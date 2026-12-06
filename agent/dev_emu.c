@@ -244,6 +244,8 @@ device_t *emu_device_create(const char *busid)
     snprintf(d->info.busid, sizeof d->info.busid, "%s", busid);
     snprintf(d->desc, sizeof d->desc, "%s", strings[2]);
     memcpy(d->dev_desc, dev_desc, sizeof dev_desc);
+    memcpy(d->cfg_desc, cfg_desc, sizeof cfg_desc);
+    d->cfg_len = sizeof cfg_desc;
     d->info.busnum = 1;
     d->info.devnum = 1;
     d->info.speed = USBIP_SPEED_SUPER;

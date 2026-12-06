@@ -17,6 +17,9 @@ wsl2usb offers two other ways in:
   captured and its driver is not swapped. A request and its answer cross
   between WSL and Windows in under a microsecond.
 
+One command in WSL, `wsl2usb up`, links the two sides and makes the fast path
+the default for every libusb program (see [Run](#run)).
+
 ```
  WSL2 (Linux)                                   Windows
  ┌───────────────────────────────┐  Hyper-V    ┌──────────────────────────────────┐
@@ -25,7 +28,7 @@ wsl2usb offers two other ways in:
  │ vhci-hcd + patched usbip-core ◄─────────────► USB/IP server                    │
  │                               │             │                                  │
  │ libusb app (UHD, ...)         │  shared     │                                  │
- │ linux/fastpath/libusb-1.0.so.0◄═════════════► fast path server                 │
+ │ libusb-1.0.so.0 (fast path)   ◄═════════════► fast path server                 │
  └───────────────────────────────┘  memory     │  ├ emulated test device          │
                                     (WSLg)     │  ├ WinUSB backend (no capture)   │
                                                │  └ VBoxUSB backend (captures via │
@@ -43,8 +46,9 @@ wsl2usb offers two other ways in:
 | VBoxUSB backend (real devices) | verified on a B210: capture in 0.36-0.47 s, control transfers (UHD firmware upload, EEPROM), release; **bulk streaming not yet tested**; on 2026-12-06 a release left the B210 at "Device Descriptor Request Failed" until replugged |
 | Device enumeration | verified on real hardware |
 | Auto-attach / re-enumeration (B210 firmware load) | `linux/autoattach.sh` follows the B210 to SuperSpeed after its firmware load; the agent now ends a session as soon as Windows reports the device removed (written, not yet tested on hardware) |
-| Windows GUI (`wsl2usb-gui.exe`) | verified: finds the WSL VM by itself, forwards/unforwards the emulated device and a B210 (capture 375 ms; unticking ended the WSL session), smoke test `agent/test/gui-smoke.sh`; following a WSL restart not yet tested |
-| Fast path (libusb over shared memory) | verified with the emulated device: `linux/fasttest` passes the same checks as the real libusb, UHD 4.8 runs on it (`uhd_find_devices --args type=b200`), the GUI shows and ends its sessions |
+| Windows GUI (`wsl2usb-gui.exe`) | verified: finds the WSL VM by itself, forwards/unforwards the emulated device and a B210 (capture 375 ms; unticking ended the WSL session), a second start brings up the running window, smoke test `agent/test/gui-smoke.sh`; following a WSL restart not yet tested |
+| One command (`wsl2usb up`) | verified: with no agent running it started the window through UAC, which found the WSL VM by itself; with the console agent and the emulated device (`linux/test/up-smoke.sh`) it sets the distribution up, has nothing to do the second time (41 ms), and `uninstall` restores the system's libusb; the `/etc/fstab` mount across a WSL restart is not yet tested |
+| Fast path (libusb over shared memory) | verified with the emulated device as the distribution's default libusb: `linux/fasttest` passes the same checks as the real libusb (descriptors, transfers, timeouts, cancel, event API), UHD 4.8 (`uhd_find_devices --args type=b200`) and `lsusb` run on it, the GUI shows and ends its sessions; exports all 99 functions of libusb 1.0.28 |
 | Fast path WinUSB backend (real devices without capture) | written, **not yet run on hardware** (the B210 needs a replug) |
 | Background service / autostart | not started |
 
@@ -75,8 +79,9 @@ carries ~0.3 GB/s each way with 48.7 µs round trips; WSLg's shared memory
 | `agent/` | Windows agent (cross-compiled with MinGW-w64): `wsl2usb-agent.exe` (console) and `wsl2usb-gui.exe` (device picker); both serve USB/IP and the fast path |
 | `agent/fastpath.c`, `agent/dev_winusb.c` | fast path server and its WinUSB backend |
 | `agent/test/` | GUI smoke test (`gui-smoke.sh`) and its window driver (`guictl.c`) |
-| `linux/wsl2usb.c` | `list` / `attach` / `detach` / `status` / `fastpath` |
-| `linux/fastusb.c` | the fast path's drop-in libusb, built as `linux/fastpath/libusb-1.0.so.0` |
+| `linux/wsl2usb.c` | `up` / `list` / `attach` / `detach` / `status` / `native` / `uninstall` |
+| `linux/test/up-smoke.sh` | unattended test of `wsl2usb up`, `native` and `uninstall` |
+| `linux/fastusb.c` | the fast path's drop-in libusb, built as `linux/fastpath/libusb-1.0.so.0`; `wsl2usb up` installs it as the system's libusb |
 | `linux/fasttest.c` | libusb checks and speed test; runs on the real libusb and on the fast path |
 | `linux/usbbench.c` | latency and throughput through usbfs |
 | `common/usbip_proto.h`, `common/fastpath_proto.h` | USB/IP and fast path wire formats |
@@ -94,55 +99,81 @@ make modules    # patched USB/IP modules for `uname -r` (rerun after WSL kernel 
 
 ## Run
 
-Start the agent on Windows (the GUI or the console agent, below) and choose
-which devices WSL may use. Then use them through either path.
-
-### The fast path (libusb programs such as UHD)
-
-For a device that Windows runs on its WinUSB driver (a B210 with Ettus's
-driver package is one). No kernel modules and no capture are needed, and
-administrator rights should not be either (not yet verified on hardware).
+### One command
 
 ```sh
-sudo ./linux/wsl2usb fastpath       # once per boot: mounts WSLg's shared memory at /mnt/wsl2usb-shm
-LD_LIBRARY_PATH=$PWD/linux/fastpath uhd_usrp_probe --args type=b200
+make                  # once, and after updates
+./linux/wsl2usb up    # afterwards from anywhere: wsl2usb up
 ```
 
-Every libusb program started with that `LD_LIBRARY_PATH` uses the fast path;
-others are unaffected. `--args type=b200` keeps UHD from also searching the
-network for Ethernet USRPs, which hung for over 30 s on the test machine with
-or without the fast path. The fast path needs GUI apps enabled in WSL
-(`guiApplications`, on by default), because the shared memory belongs to WSLg.
-The GUI shows such a device as "Attached to WSL (fast path)"; unticking it ends
-the program's access at once.
+`wsl2usb up` links this WSL distribution with Windows:
 
-Limits: libusb programs only (no kernel drivers); bulk, interrupt and control
-transfers (no isochronous); devices on WinUSB or the emulated one;
-`libusb_reset_device` aborts transfers instead of resetting the bus;
-configuration descriptors, hotplug and `libusb_get_pollfds` are not available.
-The shared memory is WSLg's internal mechanism, so a WSL update could change it;
-USB/IP keeps working regardless.
+1. The first time, and after a rebuild, it asks for your sudo password and
+   sets the distribution up:
+   - the fast path becomes the distribution's libusb, so every libusb program
+     (UHD, SoapySDR drivers, `lsusb`, ...) uses it with no extra step;
+   - `wsl2usb` goes on PATH;
+   - WSLg's shared memory is mounted now and at every WSL start.
+2. It keeps a copy of the Windows program in `%LOCALAPPDATA%\Programs\wsl2usb`
+   with a **wsl2usb** entry in the Start menu.
+3. If wsl2usb is not running on Windows, it starts it there; approve the
+   administrator prompt.
+4. It lists the devices offered to WSL.
 
-### USB/IP (any device, any Linux driver)
+Tick the devices WSL may use in the wsl2usb window on Windows (it remembers
+them), then run your program as usual:
 
 ```sh
-# WSL: load the patched modules (again after every WSL restart)
-sudo modprobe usbcore
-sudo insmod build/kernel/out/$(uname -r)/usbip-core.ko
-sudo insmod build/kernel/out/$(uname -r)/vhci-hcd.ko
+uhd_usrp_probe --args type=b200
+```
 
-sudo ./linux/autoattach.sh          # attach every offered device, and keep following them
-sudo ./linux/wsl2usb attach <busid> # or one at a time
+`--args type=b200` keeps UHD from also searching the network for Ethernet
+USRPs, which hung for over 30 s on the test machine with either libusb.
+
+Next time, run `wsl2usb up` in WSL or start **wsl2usb** from the Windows Start
+menu. `wsl2usb uninstall` undoes everything `up` did (it asks for sudo).
+
+### What the fast path covers
+
+It serves devices that Windows runs on its WinUSB driver (a B210 with Ettus's
+driver package is one). No kernel modules and no capture are needed, and
+administrator rights should not be either (not yet verified on hardware). The
+window shows such a device as "Attached to WSL (fast path)"; unticking it ends
+the program's access at once. It needs GUI apps enabled in WSL
+(`guiApplications`, on by default), because the shared memory belongs to WSLg.
+
+Limits:
+
+- libusb programs only (no kernel drivers);
+- control, bulk and interrupt transfers (no isochronous);
+- devices on WinUSB or the emulated one; others go through USB/IP, below;
+- no alternate settings other than 0, hotplug, `libusb_get_pollfds` or BOS
+  descriptors;
+- `libusb_reset_device` aborts transfers instead of resetting the bus.
+
+Without wsl2usb on Windows, libusb programs see no devices and say why once.
+The shared memory is WSLg's internal mechanism, so a WSL update could change
+it; USB/IP keeps working regardless.
+
+### Devices that need a Linux driver (USB/IP)
+
+```sh
+make modules                    # once per WSL kernel
+sudo wsl2usb attach <busid>     # loads the patched modules when needed
+sudo ./linux/autoattach.sh      # or attach every offered device, and keep following them
+sudo wsl2usb native <program>   # a libusb program on a device attached this way
 ```
 
 Real devices need usbipd-win installed (wsl2usb uses its signed VBoxUSB
-drivers) and an agent running as administrator: attaching unloads the device's
-Windows driver.
+drivers) and wsl2usb running as administrator on Windows (the window does):
+attaching unloads the device's Windows driver. `wsl2usb native` runs a program
+on the system's libusb instead of the fast path.
 
-### The GUI
+### The window
 
-Start `agent/wsl2usb-gui.exe` from WSL or Explorer; it asks for administrator
-rights through UAC. It lists the USB devices plugged into Windows: tick a device
+`wsl2usb up` or the Start menu starts it (or run `agent/wsl2usb-gui.exe`); it
+asks for administrator rights through UAC, and starting it again brings the
+running window to the front. It lists the USB devices plugged into Windows: tick a device
 to offer it to WSL, untick it to give it back to Windows (its WSL session ends,
 on either path). Choices are remembered by VID:PID in `HKLM\SOFTWARE\wsl2usb`
 (only administrators can change them), so they survive replugging and a B210's
@@ -168,15 +199,16 @@ need to run as administrator (not yet verified on hardware).
 
 ### Testing without hardware
 
-Start the agent with `--emulate`, then:
+Start the console agent with `--emulate`, then:
 
 ```sh
-LD_LIBRARY_PATH=$PWD/linux/fastpath ./linux/fasttest     # fast path; ends with PASS
-sudo ./linux/wsl2usb attach emu-1 && sudo ./linux/fasttest # the same checks over USB/IP
-sudo ./linux/usbbench                                     # usbfs numbers over USB/IP
+./linux/fasttest                                                   # fast path (after wsl2usb up); PASS
+sudo wsl2usb attach emu-1 && sudo wsl2usb native ./linux/fasttest  # the same checks over USB/IP
+sudo ./linux/usbbench                                              # usbfs numbers over USB/IP
 ```
 
-For the GUI, `agent/test/gui-smoke.sh` runs an unattended test.
+Unattended tests, with no agent running: `agent/test/gui-smoke.sh` (the window)
+and `linux/test/up-smoke.sh` (`wsl2usb up`, `native`, `uninstall`).
 
 ## Licensing note
 

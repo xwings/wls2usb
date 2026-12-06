@@ -160,7 +160,10 @@ static fp_handle_t *fp_handle(fp_session_t *fs, uint32_t id)
     return id >= 1 && id <= FP_MAX_OPEN && fs->handles[id - 1].dev ? &fs->handles[id - 1] : NULL;
 }
 
-static void fp_describe(fp_dev_t *out, const device_t *d)
+_Static_assert(sizeof(((device_t *)0)->cfg_desc) <= FP_CFG_SIZE, "configuration descriptor room");
+
+/* Device table entry i and its configuration descriptor. */
+static void fp_describe(fp_session_t *fs, int i, const device_t *d)
 {
     fp_dev_t e;
 
@@ -174,8 +177,11 @@ static void fp_describe(fp_dev_t *out, const device_t *d)
     case USBIP_SPEED_HIGH: e.speed = 3; break;
     case USBIP_SPEED_SUPER: e.speed = 4; break;
     }
+    e.config = (uint8_t)d->info.bConfigurationValue;
     memcpy(e.desc, d->dev_desc, sizeof e.desc);
-    memcpy(out, &e, sizeof e);
+    e.cfg_len = d->cfg_len;
+    memcpy(fs->base + FP_CFG_OFF + (size_t)i * FP_CFG_SIZE, d->cfg_desc, d->cfg_len);
+    memcpy(&fs->devs[i], &e, sizeof e);
 }
 
 /* The allowed devices, into the section's device table. */
@@ -185,10 +191,10 @@ static int32_t fp_list(fp_session_t *fs, uint64_t *count)
     int nfound = vbox_list(found, AGENT_MAX_DEVICES), n = 0;
 
     if (emu && agent_allowed(emu))
-        fp_describe(&fs->devs[n++], emu);
+        fp_describe(fs, n++, emu);
     for (int i = 0; i < nfound; i++) {
         if (n < FP_MAX_DEVICES && agent_allowed(found[i]))
-            fp_describe(&fs->devs[n++], found[i]);
+            fp_describe(fs, n++, found[i]);
         vbox_device_free(found[i]);
     }
     *count = (uint64_t)n;

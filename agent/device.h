@@ -98,6 +98,8 @@ struct device {
     struct usbip_usb_interface ifs[32];
     char desc[128];      /* human-readable name for the GUI, UTF-8; may be empty */
     uint8_t dev_desc[18]; /* USB device descriptor, for the fast path's device list */
+    uint8_t cfg_desc[4096]; /* configuration descriptor 0, cfg_len bytes (0: unknown), likewise */
+    uint16_t cfg_len;
     /* Client connection, set before open() and valid until close() returns.
      * shutdown() on it ends the session from any thread. */
     SOCKET conn;

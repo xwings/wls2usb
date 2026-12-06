@@ -1,10 +1,13 @@
 /*
  * wsl2usb-gui: the Windows agent with a window for choosing which USB devices
- * WSL may use. A ticked device is offered to WSL, where `wsl2usb attach` or
- * linux/autoattach.sh attaches it; unticking ends its session and gives the
- * device back to Windows. Choices are kept by VID:PID, which survives replugs
- * and re-enumeration (a B210 changes bus ID when its firmware loads), in
- * HKLM\SOFTWARE\wsl2usb (see load_rules).
+ * WSL may use. A ticked device is offered to WSL, where libusb programs open
+ * it through the fast path and `wsl2usb attach` or linux/autoattach.sh
+ * attaches it over USB/IP; unticking ends its sessions and gives the device
+ * back to Windows. Choices are kept by VID:PID, which survives replugs and
+ * re-enumeration (a B210 changes bus ID when its firmware loads), in
+ * HKLM\SOFTWARE\wsl2usb (see load_rules). `wsl2usb up` in WSL starts the GUI
+ * (and keeps a copy with a Start menu entry); a second start shows the
+ * running window instead.
  *
  *   wsl2usb-gui.exe [--vmid <wsl-vm-id>] [--emulate] [--no-elevate]
  *
@@ -752,6 +755,19 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+/* Only one wsl2usb-gui can serve the VM: a second start shows the first one's window. */
+static int show_running(void)
+{
+    HWND w = FindWindowW(L"wsl2usb", NULL);
+
+    if (!w)
+        return 0;
+    if (IsIconic(w))
+        ShowWindow(w, SW_RESTORE);
+    SetForegroundWindow(w);
+    return 1;
+}
+
 /* Start this program again with the same arguments through UAC. */
 static int relaunch_elevated(int show)
 {
@@ -804,6 +820,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         }
     }
     LocalFree(argv);
+    if (show_running()) /* before elevating: no UAC prompt for nothing */
+        return 0;
     if (elevate && !agent_is_elevated()) {
         if (relaunch_elevated(show) == 0)
             return 0;
@@ -839,8 +857,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     apply_rules();
     LOG("wsl2usb-gui built %s %s: offering %d saved device type(s)", __DATE__, __TIME__, g_nrules);
     snprintf(hint, sizeof hint,
-             "%s%sTick a device to offer it to WSL, then attach it there (sudo wsl2usb attach <bus id>, "
-             "or keep linux/autoattach.sh running). Untick it to give it back to Windows.",
+             "%s%sTick a device to offer it to WSL: libusb programs there (UHD, ...) use it directly; for a "
+             "Linux driver, attach it with sudo wsl2usb attach <bus id>. Untick it to give it back to Windows.",
              vbox_available() ? "" : "VBoxUSB drivers missing: install usbipd-win. ",
              agent_is_elevated() ? "" : "Not running as administrator: Windows will not hand devices over. ");
     set_text(g_hint, hint);

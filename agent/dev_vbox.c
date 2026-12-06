@@ -186,7 +186,7 @@ static void cycle_port(DEVINST dn, unsigned port)
 
 /* Fill USB/IP device info from the parent hub's view of the port. */
 static int hub_query(DEVINST dn, unsigned port, struct usbip_usb_device *info, struct usbip_usb_interface *ifs,
-                     uint8_t *dev_desc)
+                     uint8_t *dev_desc, uint8_t cfg[4096], uint16_t *cfg_len)
 {
     uint8_t buf[sizeof(USB_NODE_CONNECTION_INFORMATION_EX) + 64 * sizeof(USB_PIPE_INFO)];
     USB_NODE_CONNECTION_INFORMATION_EX *ci = (void *)buf;
@@ -233,7 +233,8 @@ static int hub_query(DEVINST dn, unsigned port, struct usbip_usb_device *info, s
     info->bConfigurationValue = ci->CurrentConfigurationValue;
     info->bNumInterfaces = 0;
 
-    /* Interface classes from the configuration descriptor: informational only. */
+    /* The configuration descriptor, for the fast path; its interface classes go
+     * into the USB/IP device list, informational only. */
     for (int pass = 0; pass < 2; pass++) {
         uint16_t want = pass == 0 ? 9 : (uint16_t)(rq[12 + 2] | rq[12 + 3] << 8);
         if (pass == 1 && (want < 9 || want > 4096))
@@ -247,6 +248,8 @@ static int hub_query(DEVINST dn, unsigned port, struct usbip_usb_device *info, s
             break;
         if (pass == 1) {
             uint8_t *d = rq + 12, *end = rq + n;
+            *cfg_len = (uint16_t)(n - 12);
+            memcpy(cfg, d, *cfg_len);
             while (d + 2 <= end && d[0] >= 2 && d + d[0] <= end) {
                 if (d[1] == 4 && d[0] >= 9 && d[3] == 0 && info->bNumInterfaces < 32) { /* alt 0 only */
                     ifs[info->bNumInterfaces].bInterfaceClass = d[5];
@@ -982,7 +985,7 @@ static device_t *new_device(const WCHAR *instance_id, DEVINST dn, unsigned bus, 
 
     if (!d || !v)
         goto fail;
-    if (hub_query(dn, port, &d->info, d->ifs, d->dev_desc))
+    if (hub_query(dn, port, &d->info, d->ifs, d->dev_desc, d->cfg_desc, &d->cfg_len))
         goto fail;
     if (device_name(dn, name, 128) || !WideCharToMultiByte(CP_UTF8, 0, name, -1, d->desc, sizeof d->desc, NULL, NULL))
         d->desc[0] = 0;

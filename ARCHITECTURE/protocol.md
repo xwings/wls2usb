@@ -85,7 +85,7 @@ Then the emulated-device run in [agent core](agent-core.md) How to Test.
   kernel's.
 - Changing the port changes the Hyper-V service GUID; `wsl2usb --port` and
   the console agent's `--port` must agree. The GUI always uses the default
-  (`agent/gui.c:506`).
+  (`agent/gui.c:509`).
 
 ## Open Gaps / Roadmap
 

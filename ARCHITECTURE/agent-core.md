@@ -158,7 +158,7 @@ make                                   # zero warnings expected
 ./linux/wsl2usb list                   # one row: emu-1 1209:0001 super
 sudo ./linux/wsl2usb attach emu-1      # "attached emu-1 ... on vhci port N"
 sudo ./linux/usbbench                  # latency and throughput table
-sudo ./linux/fasttest                  # libusb checks incl. EP2 timeout and cancel; ends with PASS
+sudo ./linux/wsl2usb native ./linux/fasttest   # libusb checks on usbfs incl. EP2 timeout and cancel; PASS
 sudo ./linux/wsl2usb attach emu-1      # "agent refused emu-1" (already attached)
 sudo ./linux/wsl2usb detach N
 taskkill.exe /IM wsl2usb-agent.exe /F

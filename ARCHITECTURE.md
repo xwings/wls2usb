@@ -15,15 +15,18 @@ eatmycode_version: "1.2.0"
     (`AF_HYPERV` on Windows, `AF_VSOCK` in WSL), not TCP. In WSL the kernel's
     `vhci_hcd` owns the data path; on Windows a native agent serves USB/IP
     and captures devices through usbipd-win's signed VBoxUSB drivers.
-  - *Fast path*, for libusb programs such as UHD: a drop-in
-    `libusb-1.0.so.0` hands libusb calls to the agent through memory both
-    sides map (WSLg's shared-memory share). The agent drives the device on
-    its own Windows WinUSB driver, so there is no capture.
-- **Observable behavior:** `linux/wsl2usb list|attach|detach|status|fastpath`
-  in WSL, and libusb programs started with
-  `LD_LIBRARY_PATH=linux/fastpath`. On Windows, `agent/wsl2usb-agent.exe`
-  (console, allowlist from flags) or `agent/wsl2usb-gui.exe` (a window with
-  a checkbox per device). Both serve both paths.
+  - *Fast path*, the default for libusb programs such as UHD: a drop-in
+    `libusb-1.0.so.0`, installed as the distribution's libusb by
+    `wsl2usb up`, hands libusb calls to the agent through memory both sides
+    map (WSLg's shared-memory share). The agent drives the device on its own
+    Windows WinUSB driver, so there is no capture.
+- **Observable behavior:** in WSL, `linux/wsl2usb up` (one command: sets the
+  distribution up, starts the GUI on Windows if no agent answers, lists the
+  offered devices), then any libusb program reaches the offered devices;
+  `wsl2usb list|attach|detach|status|native|uninstall`. On Windows,
+  `agent/wsl2usb-agent.exe` (console, allowlist from flags) or
+  `wsl2usb-gui.exe` (a window with a checkbox per device; after `up` also in
+  the Start menu). Both serve both paths.
 - **Platforms (observed, not a support matrix):** Windows 11 Pro build 26300
   x64, WSL 2.6.2, WSL kernel 6.6.87.2-microsoft-standard-WSL2, usbipd-win
   installed for its drivers. Nothing else has been tested.
@@ -36,9 +39,9 @@ eatmycode_version: "1.2.0"
     cannot carry large URBs; the patched module is mandatory
     (`kernel/usbip-vsock.patch`).
   - The WSL VM ID changes on every WSL restart; the Windows listener must
-    bind to the current one (`agent/agent.c:373`, `agent/gui.c:534`).
+    bind to the current one (`agent/agent.c:373`, `agent/gui.c:537`).
   - Capturing a device needs administrator rights on Windows
-    (`agent/dev_vbox.c:765`).
+    (`agent/dev_vbox.c:768`).
   - `vhci_hcd` before Linux 6.12 has no SuperSpeed+; devices are reported as
     SuperSpeed (`agent/dev_vbox.c:222`).
 - **Safety rule:** only devices the user chose are offered to WSL, because
@@ -52,7 +55,7 @@ eatmycode_version: "1.2.0"
 | Area | Language | Build | Evidence |
 | ---- | -------- | ----- | -------- |
 | `agent/` | C (gnu11), Win32 | `x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=gnu11 -static`, `x86_64-w64-mingw32-windres` | `agent/Makefile` |
-| `linux/` | C (gnu11), bash | `gcc -O2 -Wall -Wextra -std=gnu11`; the fast path library with `-fPIC -shared -Wl,-soname,libusb-1.0.so.0` against `libusb.h` | `linux/Makefile` |
+| `linux/` | C (gnu11), bash | `gcc -O2 -Wall -Wextra -std=gnu11`; the fast path library with `-fPIC -shared -Wl,-soname,libusb-1.0.so.0` against `libusb.h`, and a build check that it exports every function of the system's libusb | `linux/Makefile` |
 | `common/` | C headers (both compilers) | included by `agent/` and `linux/` | `common/usbip_proto.h`, `common/fastpath_proto.h` |
 | `kernel/` | kernel C patch, bash | kernel kbuild, `CC` defaults to `gcc-12` | `kernel/build-modules.sh:22` |
 | `bench/` | C | `gcc -O2 -Wall -pthread`, MinGW `-O2 -Wall -static` | `bench/Makefile` |
@@ -102,20 +105,28 @@ eatmycode_version: "1.2.0"
   under `g_lock` (`agent/agent.c:35-46`). URB tables and reply queues: one
   `struct session` per connection (`agent/session.c:26-39`). Capture state:
   `vbox_t` per device (`agent/dev_vbox.c:87-99`). The GUI's choices:
-  `g_rules` in `agent/gui.c:77` and `HKLM\SOFTWARE\wsl2usb` (`Forward`).
-  WSL attach records: `/run/wsl2usb/port<N>` (`linux/wsl2usb.c:242-250`).
+  `g_rules` in `agent/gui.c:80` and `HKLM\SOFTWARE\wsl2usb` (`Forward`).
+  WSL attach records: `/run/wsl2usb/port<N>` (`linux/wsl2usb.c:414-422`).
   Fast path: one `fp_session` per client (`agent/fastpath.c`); the shared
   section belongs to the WSL process, which also allocates its data arena.
+  What `wsl2usb up` installs and `wsl2usb uninstall` removes:
+  `/usr/local/lib/wsl2usb/libusb-1.0.so.0`, `/etc/ld.so.conf.d/00-wsl2usb.conf`,
+  `/usr/local/bin/wsl2usb`, one `/etc/fstab` entry, and on Windows
+  `%LOCALAPPDATA%\Programs\wsl2usb\wsl2usb-gui.exe` with a Start-menu entry
+  (`linux/wsl2usb.c:540`, `linux/wsl2usb.c:697`, `linux/wsl2usb.c:796`).
 - **Trust boundaries:** everything arriving from WSL over the socket or
   through a fast path section is untrusted (bus IDs, URB lengths, endpoints,
   ISO descriptors, arena offsets; validated in `agent/session.c:226-250`,
-  `agent/agent.c:265-274` and `agent/fastpath.c:274-300`). The elevated GUI
+  `agent/agent.c:265-274` and `agent/fastpath.c:280-306`). The elevated GUI
   acts on its saved choices, so they live where only administrators can write
-  (`HKLM`, `agent/gui.c:163-219`); device-supplied names are flattened to one
-  line (`agent/dev_vbox.c:989-991`); the HCS JSON is parsed with bounded copies
-  (`agent/gui.c:420`). The listener binds to one VM ID, never the Hyper-V
+  (`HKLM`, `agent/gui.c:166-222`); device-supplied names are flattened to one
+  line (`agent/dev_vbox.c:992-994`); the HCS JSON is parsed with bounded copies
+  (`agent/gui.c:423`). The listener binds to one VM ID, never the Hyper-V
   wildcard, so other VMs cannot connect, and WSL lets only SYSTEM and the VM's
-  owner bind on its VM.
+  owner bind on its VM. Every libusb program in the distribution, root's
+  included, loads the fast path library, so `up` installs a root-owned copy
+  rather than pointing the loader at the build tree, and the library parses
+  device-supplied descriptors with bounds checks (`linux/fastusb.c:965`).
 - **Cross-cutting invariants:**
   - The allowlist decides what WSL can list, import or open through the
     fast path, and it is checked under the same lock that records the attach
@@ -127,7 +138,7 @@ eatmycode_version: "1.2.0"
   - A session's socket stays open while its bus ID is in the attached table,
     so `shutdown()` from another thread is safe (`agent/agent.c:43`).
   - A captured device is released (driver restored, port cycled) when its
-    session ends, unless it was unplugged (`agent/dev_vbox.c:897`).
+    session ends, unless it was unplugged (`agent/dev_vbox.c:900`).
 - **Decisions with evidence:** Hyper-V socket instead of TCP (`bench/`,
   README numbers); usbipd-win's VBoxUSB drivers instead of a custom driver
   (signed, HVCI compatible; `agent/dev_vbox.c:1-11`); HCS lookup of the WSL
@@ -136,20 +147,32 @@ eatmycode_version: "1.2.0"
   `HcsVirtualMachineBackend.cpp`; observed HCS document in
   [GUI](ARCHITECTURE/gui.md)); the fast path on WSLg's shared memory because
   it measured 0.07 µs round trips and tens of GB/s against 48.7 µs and
-  ~0.3 GB/s for the Hyper-V socket ([bench](ARCHITECTURE/bench.md)).
+  ~0.3 GB/s for the Hyper-V socket ([bench](ARCHITECTURE/bench.md)); the fast
+  path as the distribution's libusb through `/etc/ld.so.conf.d` rather than
+  `LD_LIBRARY_PATH` (which misses sudo and services), exporting every libusb
+  function, because 11 of the 18 libusb users installed on the test machine
+  imported functions its first version lacked and most are linked `BIND_NOW`
+  ([fast path](ARCHITECTURE/fastpath.md)).
 
 ## Runtime and Data Flow
 
-1. **WSL setup:** load `usbip-core.ko` and `vhci-hcd.ko` built by
-   `kernel/build-modules.sh`; the patched core exposes
-   `/sys/module/usbip_core/parameters/wsl2usb_vsock`, which `wsl2usb attach`
-   checks (`linux/wsl2usb.c:185-194`).
+1. **WSL setup:** `wsl2usb up` (`linux/wsl2usb.c:749`) checks the
+   distribution and, through sudo only when something is missing or stale,
+   installs the fast path library as the distribution's libusb, links
+   `wsl2usb` into PATH and mounts WSLg's share at `/mnt/wsl2usb-shm` (also via
+   `/etc/fstab`). It copies the GUI to `%LOCALAPPDATA%\Programs\wsl2usb`,
+   starts it if no agent answers (UAC), and lists the offered devices. For
+   USB/IP, `wsl2usb attach` loads `usbip-core.ko` and `vhci-hcd.ko` built by
+   `kernel/build-modules.sh` when needed; the patched core exposes
+   `/sys/module/usbip_core/parameters/wsl2usb_vsock`, which `attach` checks
+   (`linux/wsl2usb.c:354-366`).
 2. **Windows start:** console: `main()` parses flags into an
    `agent_allowlist_t`, binds the Hyper-V socket to `--vmid`, runs the accept
    loop on the main thread (`agent/main.c:37`). GUI: `WinMain` relaunches
-   itself through UAC, loads the saved choices from HKLM, applies them as the
+   itself through UAC (unless a GUI window exists: then it raises that one and
+   exits), loads the saved choices from HKLM, applies them as the
    allowlist, and starts a watch thread that looks up the WSL VM every 2 s and
-   (re)binds the listener (`agent/gui.c:781`, `agent/gui.c:534`).
+   (re)binds the listener (`agent/gui.c:797`, `agent/gui.c:537`).
 3. **List:** `wsl2usb list` connects to vsock CID 2 port 3240, sends
    `OP_REQ_DEVLIST`; `op_devlist` enumerates present USB devices
    (CfgMgr32 + parent hub IOCTLs) and returns the allowed ones
@@ -159,39 +182,41 @@ eatmycode_version: "1.2.0"
    remove Windows driver, add a VBoxUSBMon filter, cycle the port, claim the
    VBoxUSB stub), replies, and runs `session_run`; WSL writes
    `"port fd devid speed"` to `vhci_hcd`'s `attach` file so the kernel owns
-   the socket (`agent/agent.c:265`, `linux/wsl2usb.c:224-240`).
+   the socket (`agent/agent.c:265`, `linux/wsl2usb.c:395-412`).
 5. **URBs:** `session_run` reads `CMD_SUBMIT`/`CMD_UNLINK`, the backend issues
    `SUPUSB_IOCTL_SEND_URB` on an I/O completion port, completions go back in
-   order (`agent/session.c:335`, `agent/dev_vbox.c:580`).
+   order (`agent/session.c:335`, `agent/dev_vbox.c:583`).
 6. **Teardown:** WSL detaches, or the agent shuts the socket down (GUI
    untick or close via `agent_set_allowlist`, Windows removal notification
    in `removal_cb`); `session_run` aborts endpoints, waits up to 15 s for
    outstanding URBs, then `close` releases the device and `attach_end` frees
    the slot (`agent/agent.c:303-313`).
-7. **Fast path:** once per boot `sudo wsl2usb fastpath` mounts WSLg's share
-   at `/mnt/wsl2usb-shm`. A libusb program started with
-   `LD_LIBRARY_PATH=linux/fastpath` creates a section there and connects
-   with `OP_REQ_FASTPATH` (`agent/agent.c:317`). From then on its libusb calls
+7. **Fast path:** any libusb program loads the installed library (or the
+   tree's build with `LD_LIBRARY_PATH=linux/fastpath`). At its first device
+   list the library creates a section on the share and connects with
+   `OP_REQ_FASTPATH` (`agent/agent.c:317`); without an agent it lists nothing.
+   The device list carries each device's descriptors. From then on its libusb calls
    are requests in the section; the agent opens allowed devices on WinUSB (no
    capture), runs transfers through the backends, and posts completions; the
    program's event handling runs the callbacks
    ([fast path](ARCHITECTURE/fastpath.md)).
 - **Threads (Windows):** accept loop; one thread per connection; per
   captured device an IOCP completion thread at `THREAD_PRIORITY_TIME_CRITICAL`
-  (`agent/dev_vbox.c:873`) and CfgMgr removal callbacks; GUI: UI thread,
+  (`agent/dev_vbox.c:876`) and CfgMgr removal callbacks; GUI: UI thread,
   watch thread, listener thread; per fast path client its connection thread
   polls while busy, and each WinUSB device has a completion thread.
   Cross-thread GUI updates only go through `PostMessageW`
-  (`agent/gui.c:96-138`).
+  (`agent/gui.c:99-141`).
 - **Configuration:** console flags (`agent/main.c:1-9`); GUI flags
-  `--vmid --emulate --no-elevate` (`agent/gui.c:9`); `HKLM\SOFTWARE\wsl2usb`; vsock port
-  3240 (`common/usbip_proto.h:35`).
+  `--vmid --emulate --no-elevate` (`agent/gui.c:12`); `HKLM\SOFTWARE\wsl2usb`; vsock port
+  3240 (`common/usbip_proto.h:35`); in WSL, what `up` installs (State
+  ownership above) and `WSL2USB_SHM_DIR` for the library's share.
 - **Failure and recovery:** unplug or self re-enumeration (B210 firmware
   load) → removal callback ends the session without cycling the port
-  (`agent/dev_vbox.c:682`, `agent/dev_vbox.c:901-907`); URBs that never
+  (`agent/dev_vbox.c:685`, `agent/dev_vbox.c:904-910`); URBs that never
   complete → the session state is leaked on purpose rather than freed under a
   late completion (`agent/session.c:375-379`); listener failure → console
-  exits 1, GUI rebinds within 2 s (`agent/gui.c:556`).
+  exits 1, GUI rebinds within 2 s (`agent/gui.c:559`).
 
 ## Workspace Map
 
@@ -200,6 +225,7 @@ eatmycode_version: "1.2.0"
 | `agent/` | Windows agent sources, `Makefile`, GUI resources | source of truth |
 | `agent/test/` | GUI smoke test and its window driver | test tooling |
 | `linux/` | WSL tools, `autoattach.sh`, the fast path library (`fastusb.c`) and its test (`fasttest.c`) | source of truth |
+| `linux/test/` | `up-smoke.sh`: `wsl2usb up`/`native`/`uninstall` smoke test | test tooling; changes system files and restores them |
 | `common/usbip_proto.h`, `common/fastpath_proto.h` | wire formats shared by both sides | change both sides together |
 | `kernel/` | `usbip-vsock.patch`, `build-modules.sh` | patch applies with `-p4` to `drivers/usb/usbip` |
 | `bench/` | transport benchmark | research tool |
@@ -208,7 +234,9 @@ eatmycode_version: "1.2.0"
 | `*.exe`, `linux/wsl2usb`, `linux/usbbench`, `linux/fasttest`, `linux/fastpath/`, `bench/hvbench-client`, `bench/shmbench-client`, `agent/gui-res.o` | build outputs | regenerate with `make`; ignored (`.gitignore`) |
 | `README.md` | human build/run guide and status | update with user-visible changes |
 
-No tests directory beyond `agent/test/`, no migrations, no vendored code.
+No tests directories beyond `agent/test/` and `linux/test/`, no migrations,
+no vendored code. Outside the tree, `wsl2usb up` installs into
+`/usr/local`, `/etc` and `%LOCALAPPDATA%` (State ownership above).
 
 ## Coding Style and Code Design
 
@@ -222,11 +250,11 @@ No tests directory beyond `agent/test/`, no migrations, no vendored code.
 - **Errors:** USB/IP status fields carry negated Linux errno values
   (`LNX_*`, `agent/device.h:20-32`); import replies use `ST_*`
   (`agent/device.h:38-44`); Windows-side failures are logged with `LOG()`
-  (`agent/device.h:127`) and mapped, not propagated as Win32 codes; WSL tools
+  (`agent/device.h:129`) and mapped, not propagated as Win32 codes; WSL tools
   print to stderr and exit non-zero.
 - **Strings on Windows:** wide (`W`) APIs at Win32 boundaries, UTF-8 inside
-  (device names, logs, saved choices) (`agent/dev_vbox.c:1000`,
-  `agent/gui.c:103`).
+  (device names, logs, saved choices) (`agent/dev_vbox.c:1003`,
+  `agent/gui.c:106`).
 - **Reuse before writing:** `recv_exact`/`send_exact` (`agent/agent.c:196`),
   `prop_string` for device properties (`agent/dev_vbox.c:119`),
   `agent_parse_id` and `agent_id_matches` for VID:PID syntax and matching
@@ -242,13 +270,14 @@ No tests directory beyond `agent/test/`, no migrations, no vendored code.
 
 | Command (repo root unless noted) | Proves | Prerequisites |
 | -------------------------------- | ------ | ------------- |
-| `make` | agent, GUI, WSL tools build with zero warnings | MinGW-w64, gcc |
+| `make` | agent, GUI, WSL tools build with zero warnings; the fast path library exports every function of the system's libusb (the build fails otherwise) | MinGW-w64, gcc, `libusb-1.0-0-dev` |
 | `make modules` | patched modules for `uname -r`, vermagic checked | kernel build deps, network on first run |
-| `sudo insmod build/kernel/out/$(uname -r)/usbip-core.ko` then `vhci-hcd.ko` | modules load; `cat /sys/module/usbip_core/parameters/wsl2usb_vsock` prints `1` | `sudo modprobe usbcore` first |
-| `./agent/wsl2usb-agent.exe --vmid "$(wslinfo --vm-id -n)" --emulate &` then `./linux/wsl2usb list`, `sudo ./linux/wsl2usb attach emu-1`, `sudo ./linux/usbbench` | console agent, protocol, vhci path; numbers comparable to README | modules loaded |
-| `agent/test/gui-smoke.sh` | GUI: offer, attach, untick ends the session, close gives devices back, unelevated GUI cannot change saved choices; prints `PASS` | modules loaded, sudo, no agent or GUI running |
-| `sudo ./linux/wsl2usb fastpath`, agent with `--emulate`, then `LD_LIBRARY_PATH=$PWD/linux/fastpath ./linux/fasttest` | fast path: libusb semantics and speed; prints `PASS` | GUI apps enabled in WSL (WSLg) |
-| `sudo ./linux/wsl2usb attach emu-1 && sudo ./linux/fasttest` | the same checks on the real libusb over USB/IP (baseline) | modules loaded |
+| `sudo ./linux/wsl2usb attach emu-1` with no usbip module loaded (agent running) | `attach` loads the patched modules; `cat /sys/module/usbip_core/parameters/wsl2usb_vsock` prints `1` | `make modules` |
+| `./agent/wsl2usb-agent.exe --vmid "$(wslinfo --vm-id -n)" --emulate &` then `./linux/wsl2usb list`, `sudo ./linux/wsl2usb attach emu-1`, `sudo ./linux/usbbench` | console agent, protocol, vhci path; numbers comparable to README | `make modules` |
+| `agent/test/gui-smoke.sh` | GUI: a second start leaves the first window serving, offer, attach, untick ends the session, close gives devices back, unelevated GUI cannot change saved choices; prints `PASS` | `make modules`, sudo, no agent or GUI running |
+| `linux/test/up-smoke.sh` | `wsl2usb up` sets the distribution up and is a no-op the second time, libusb programs use the fast path by default, without an agent they load and list nothing, `attach` loads the modules, `native` runs on the system's libusb, `uninstall` restores it; prints `PASS` | `make modules`, sudo, no agent or GUI running, WSLg |
+| agent with `--emulate`, then `LD_LIBRARY_PATH=$PWD/linux/fastpath ./linux/fasttest` (or `./linux/fasttest` after `wsl2usb up`) | fast path: libusb semantics (descriptors, transfers, timeouts, cancel, event API) and speed; prints `PASS` | GUI apps enabled in WSL (WSLg), share mounted (`wsl2usb up`) |
+| `sudo ./linux/wsl2usb attach emu-1 && sudo ./linux/wsl2usb native ./linux/fasttest` | the same checks on the real libusb over USB/IP (baseline) | `make modules` |
 | `make -C bench stream` | raw transport throughput and stalls | none |
 
 - No unit tests and no CI. Hardware behavior (VBoxUSB capture, release,
@@ -263,12 +292,16 @@ No tests directory beyond `agent/test/`, no migrations, no vendored code.
   run without `--vmid` (HCS lookup); `agent/dev_vbox.c` → capture/release of
   a real device; `kernel/` → `make modules`, load, emulated-device run;
   `agent/fastpath.c`, `common/fastpath_proto.h` or `linux/fastusb.c` →
-  `fasttest` on both libusbs; `agent/dev_emu.c` → `fasttest` on both (EP2
-  timeout and cancel); `agent/dev_winusb.c` → a WinUSB device on hardware.
+  `fasttest` on both libusbs and `up-smoke.sh`; `agent/dev_emu.c` →
+  `fasttest` on both (descriptors, EP2 timeout and cancel);
+  `agent/dev_winusb.c` → a WinUSB device on hardware; `linux/wsl2usb.c` →
+  `up-smoke.sh`, and `wsl2usb up` with no agent running (starts the GUI
+  through UAC).
 - **Coverage gaps:** HCS lookup, saved choices in HKLM and WSL-restart
   rebinding (need elevation; restart untested); VBoxUSB and WinUSB backends
   without hardware (WinUSB never ran yet); isochronous transfers; `wsl2usb`
-  CLI parsing; multi-device sessions; malformed fast path requests.
+  argument parsing; the `/etc/fstab` mount across a WSL restart;
+  multi-device sessions; malformed fast path requests.
 
 ## Roadmap
 
@@ -277,17 +310,21 @@ Status from `README.md` and tests run on 2026-12-06:
 - **Done:** kernel fix; agent and Hyper-V socket transport; emulated
   SuperSpeed device; device enumeration; VBoxUSB capture, control transfers
   and release on a B210; Windows GUI (HCS lookup, forward/unforward,
-  smoke test); libusb fast path over WSLg's shared memory (verified with the
-  emulated device and UHD discovery).
+  smoke test, single instance); libusb fast path over WSLg's shared memory
+  (verified with the emulated device and UHD discovery), installed as the
+  distribution's default libusb by the one command `wsl2usb up`, with
+  configuration descriptors and every libusb function
+  ([WSL tools](ARCHITECTURE/linux-tools.md), `linux/test/up-smoke.sh`).
 - **In progress:** the fast path's WinUSB backend on the B210
   ([fast path](ARCHITECTURE/fastpath.md) Open Gaps).
 - **Open, accepted in README Status:** bulk streaming on real B210 hardware;
   auto-attach across the B210 firmware re-enumeration on hardware;
-  background service/autostart (not started).
+  background service/autostart (not started); the `/etc/fstab` mount of the
+  shared memory across a WSL restart (untested; `up` mounts it if missing).
 - **Open, found 2026-12-06:** releasing a B210 that runs UHD firmware at high
   speed left it at "Device Descriptor Request Failed" until replugged (also
   seen 2026-12-05 after an FX3 reset); release cycles the port
-  (`agent/dev_vbox.c:836`). Owner: [VBoxUSB backend](ARCHITECTURE/vbox-backend.md).
+  (`agent/dev_vbox.c:839`). Owner: [VBoxUSB backend](ARCHITECTURE/vbox-backend.md).
 - **Proposal (not accepted): USB/IP over shared memory.** The libusb fast
   path uses WSLg's shared memory only for libusb programs. Kernel-driver
   devices still go through USB/IP, whose Hyper-V socket carries ~0.3 GB/s
@@ -300,8 +337,9 @@ Status from `README.md` and tests run on 2026-12-06:
   Owners: [agent core](ARCHITECTURE/agent-core.md),
   [WSL tools](ARCHITECTURE/linux-tools.md). Success check: `usbbench` over
   USB/IP above 1 GB/s each way with the emulated device.
-- **Proposals (not accepted):** `op_devlist` sends a configuration
-  descriptor request to every USB device on each list and
+- **Proposals (not accepted):** `op_devlist` (and the fast path's device
+  list) sends a configuration descriptor request to every USB device on each
+  list and
   `linux/autoattach.sh` lists every 0.3 s; filtering by VID:PID from the
   instance ID before `hub_query` would avoid touching devices that are not
   offered. Success check: autoattach running does not issue requests to
@@ -491,9 +529,9 @@ inapplicability. Findings feed Write and Gate directly.
 | USB/IP protocol | [protocol](ARCHITECTURE/protocol.md) | `common/usbip_proto.h` | Wire structs, opcodes, speeds, vsock port | Changing a message, the port or the version | agent core, WSL tools, kernel |
 | Windows agent core | [agent core](ARCHITECTURE/agent-core.md) | `agent/agent.{c,h}`, `agent/core.h`, `agent/main.c`, `agent/session.c`, `agent/device.h`, `agent/dev_emu.c`, `agent/Makefile` | Allowlist, device list/import, attached table, URB sessions, listener, console agent, emulated device | Allowlist rules, CLI flags, URB ordering or throughput, new operations | protocol, VBoxUSB backend, GUI, WSL tools |
 | VBoxUSB backend | [VBoxUSB backend](ARCHITECTURE/vbox-backend.md) | `agent/dev_vbox.c` | Enumeration and names, capture/release, URB I/O for real devices | A device fails to capture, release or transfer; display names | agent core, GUI |
-| Fast path | [fast path](ARCHITECTURE/fastpath.md) | `common/fastpath_proto.h`, `agent/fastpath.c`, `agent/dev_winusb.c`, `linux/fastusb.c`, `linux/fasttest.c` | libusb programs in WSL served through WSLg's shared memory; WinUSB devices without capture | UHD/libusb behavior or speed, the drop-in library, the WinUSB backend | agent core, VBoxUSB backend, GUI, WSL tools, bench |
-| Windows GUI | [GUI](ARCHITECTURE/gui.md) | `agent/gui.c`, `agent/gui.rc`, `agent/gui.manifest`, `agent/test/` | Device picker, saved choices (HKLM), WSL VM lookup and listener, elevation, close | Window behavior, saved choices, VM discovery, GUI tests | agent core, VBoxUSB backend |
-| WSL tools | [WSL tools](ARCHITECTURE/linux-tools.md) | `linux/` | `wsl2usb` list/attach/detach/status, `autoattach.sh`, `usbbench` | Attaching in WSL, vhci sysfs, usbfs benchmarks | protocol, kernel patch, agent core |
+| Fast path | [fast path](ARCHITECTURE/fastpath.md) | `common/fastpath_proto.h`, `agent/fastpath.c`, `agent/dev_winusb.c`, `linux/fastusb.c`, `linux/fasttest.c` | libusb programs in WSL served through WSLg's shared memory (the distribution's default libusb); descriptors; WinUSB devices without capture | UHD/libusb behavior or speed, the drop-in library and its exports, the WinUSB backend | agent core, VBoxUSB backend, GUI, WSL tools, bench |
+| Windows GUI | [GUI](ARCHITECTURE/gui.md) | `agent/gui.c`, `agent/gui.rc`, `agent/gui.manifest`, `agent/test/` | Device picker, saved choices (HKLM), WSL VM lookup and listener, elevation, single instance, close | Window behavior, saved choices, VM discovery, GUI tests | agent core, VBoxUSB backend, WSL tools |
+| WSL tools | [WSL tools](ARCHITECTURE/linux-tools.md) | `linux/` (except the fast path's files), `linux/test/` | `wsl2usb up`/uninstall/native (setup on both sides), list/attach/detach/status, module loading, `autoattach.sh`, `usbbench` | Setting WSL up, the one command, attaching in WSL, vhci sysfs, usbfs benchmarks | protocol, kernel patch, agent core, fast path, GUI |
 | Kernel patch | [kernel patch](ARCHITECTURE/kernel-patch.md) | `kernel/` | vsock-safe `usbip_recv()`, module build for the running kernel | New WSL kernel, module load or vermagic errors | WSL tools |
 | Transport bench | [bench](ARCHITECTURE/bench.md) | `bench/` | TCP vs Hyper-V socket measurements | Transport performance questions | none |
 | DDA probe | [DDA probe](ARCHITECTURE/dda-probe.md) | `dda/` | PCI passthrough feasibility check | Real controller passthrough questions | none |

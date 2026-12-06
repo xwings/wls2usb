@@ -24,7 +24,7 @@
 #define OP_REP_FASTPATH 0x00F0 /* status 0: the agent serves the section */
 
 #define FP_MAGIC 0x3170662d75327377ULL /* "w2u-fp1" */
-#define FP_VERSION 1
+#define FP_VERSION 2
 
 #define FP_REQS 1024                /* request ring entries (power of two) */
 #define FP_CPLS 4096                /* completion ring entries; also the most requests in flight */
@@ -36,6 +36,8 @@
 #define FP_REQ_OFF 4096
 #define FP_CPL_OFF (FP_REQ_OFF + FP_REQS * 64)
 #define FP_DEV_OFF (FP_CPL_OFF + FP_CPLS * 32)
+#define FP_CFG_SIZE 4096            /* configuration descriptor room per device table entry */
+#define FP_CFG_OFF (FP_DEV_OFF + FP_MAX_DEVICES * 64)
 #define FP_ARENA_OFF (1u << 20)
 #define FP_SECTION_SIZE ((uint64_t)FP_ARENA_OFF + FP_ARENA_SIZE)
 
@@ -61,7 +63,7 @@ typedef struct {
 } fp_ctl_t;
 
 enum {
-    FP_OP_LIST = 1, /* allowed devices -> device table; value = count */
+    FP_OP_LIST = 1, /* allowed devices -> device table and their configuration descriptors; value = count */
     FP_OP_OPEN,     /* busid -> value = handle */
     FP_OP_CLOSE,    /* handle; aborts its transfers first */
     FP_OP_CLAIM,    /* handle, arg = interface */
@@ -116,10 +118,11 @@ typedef struct {
 typedef struct {
     char busid[16];
     uint8_t bus, port;
-    uint8_t speed; /* enum libusb_speed: 1 low, 2 full, 3 high, 4 super */
-    uint8_t reserved;
+    uint8_t speed;    /* enum libusb_speed: 1 low, 2 full, 3 high, 4 super */
+    uint8_t config;   /* bConfigurationValue of the active configuration; 0: unconfigured */
     uint8_t desc[18]; /* USB device descriptor */
-    uint8_t pad[26];
+    uint16_t cfg_len; /* bytes of configuration descriptor 0 at FP_CFG_OFF + entry * FP_CFG_SIZE; 0: none */
+    uint8_t pad[24];
 } fp_dev_t;
 
 _Static_assert(sizeof(fp_hello_t) == 72, "fp_hello_t");
@@ -127,7 +130,8 @@ _Static_assert(sizeof(fp_ctl_t) == 512, "fp_ctl_t");
 _Static_assert(sizeof(fp_req_t) == 64, "fp_req_t");
 _Static_assert(sizeof(fp_cpl_t) == 32, "fp_cpl_t");
 _Static_assert(sizeof(fp_dev_t) == 64, "fp_dev_t");
-_Static_assert(FP_DEV_OFF + FP_MAX_DEVICES * sizeof(fp_dev_t) <= FP_ARENA_OFF, "section layout");
+_Static_assert(FP_CFG_OFF == FP_DEV_OFF + FP_MAX_DEVICES * sizeof(fp_dev_t), "section layout");
+_Static_assert(FP_CFG_OFF + FP_MAX_DEVICES * FP_CFG_SIZE <= FP_ARENA_OFF, "section layout");
 
 static inline uint64_t fp_load(volatile uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void fp_store(volatile uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }

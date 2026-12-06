@@ -2,11 +2,13 @@
  * fasttest: checks a libusb implementation against the agent's emulated
  * device (1209:0001) and measures it: descriptors, control and bulk transfers,
  * a timeout and cancellation on EP2 (which holds IN transfers until they are
- * cancelled), then round trips and streaming throughput. The same program runs
- * on the real libusb (device attached over USB/IP) and on the fast path:
+ * cancelled), the event-handling API, then round trips and streaming
+ * throughput. The same program runs on the fast path and on the real libusb
+ * (device attached over USB/IP):
  *
- *   sudo linux/wsl2usb attach emu-1 && sudo linux/fasttest     # usbfs over USB/IP
- *   LD_LIBRARY_PATH=linux/fastpath linux/fasttest               # fast path
+ *   linux/fasttest                                  # fast path, once `wsl2usb up` installed it
+ *   LD_LIBRARY_PATH=linux/fastpath linux/fasttest   # fast path, the build in this tree
+ *   sudo linux/wsl2usb attach emu-1 && sudo linux/wsl2usb native linux/fasttest   # usbfs over USB/IP
  *
  *   fasttest [--secs S]    (seconds per throughput run, default 2)
  *
@@ -15,10 +17,12 @@
 #define _GNU_SOURCE
 #include <libusb-1.0/libusb.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define VID 0x1209
 #define PID 0x0001
@@ -54,6 +58,40 @@ static void report(const char *name, double *us, int n)
     printf("  %-30s p50 %7.1f us  p99 %7.1f us  max %8.1f us\n", name, us[n / 2], us[n * 99 / 100], us[n - 1]);
 }
 
+/* The emulated device's configuration (agent/dev_emu.c): one interface with
+ * bulk EP1 OUT, EP1 IN and EP2 IN of 1024-byte packets, each followed by a
+ * SuperSpeed endpoint companion (16-packet bursts on EP1). */
+static void config_tests(libusb_device *dev)
+{
+    static const uint8_t addr[3] = {0x01, 0x81, 0x82};
+    struct libusb_config_descriptor *c;
+    struct libusb_ss_endpoint_companion_descriptor *comp;
+    uint8_t ports[8];
+    int r = libusb_get_active_config_descriptor(dev, &c), ok;
+
+    check(!r, "configuration descriptor", r ? libusb_error_name(r) : NULL);
+    if (r)
+        return;
+    ok = c->bConfigurationValue == 1 && c->bNumInterfaces == 1 && c->interface[0].num_altsetting == 1 &&
+         c->interface[0].altsetting[0].bNumEndpoints == 3;
+    for (int i = 0; ok && i < 3; i++) {
+        const struct libusb_endpoint_descriptor *ep = &c->interface[0].altsetting[0].endpoint[i];
+        ok = ep->bEndpointAddress == addr[i] && ep->wMaxPacketSize == 1024 && ep->extra_length == 6 &&
+             ep->extra[1] == LIBUSB_DT_SS_ENDPOINT_COMPANION;
+    }
+    check(ok, "interface and endpoints", NULL);
+    r = ok ? libusb_get_ss_endpoint_companion_descriptor(g_ctx, &c->interface[0].altsetting[0].endpoint[1], &comp)
+           : LIBUSB_ERROR_NOT_FOUND;
+    check(!r && comp->bMaxBurst == 15, "SuperSpeed endpoint companion", r ? libusb_error_name(r) : NULL);
+    if (!r)
+        libusb_free_ss_endpoint_companion_descriptor(comp);
+    libusb_free_config_descriptor(c);
+    r = libusb_get_max_packet_size(dev, 0x81);
+    check(r == 1024, "max packet size", r < 0 ? libusb_error_name(r) : NULL);
+    r = libusb_get_port_numbers(dev, ports, sizeof ports);
+    check(r >= 1, "port numbers", r < 0 ? libusb_error_name(r) : NULL);
+}
+
 static libusb_device_handle *open_emulated(void)
 {
     libusb_device **list;
@@ -68,6 +106,7 @@ static libusb_device_handle *open_emulated(void)
         if (libusb_get_device_descriptor(list[i], &d) || d.idVendor != VID || d.idProduct != PID)
             continue;
         check(d.bcdUSB == 0x0320 && d.bDeviceClass == 0xFF && d.iProduct == 2, "device descriptor", NULL);
+        config_tests(list[i]);
         int r = libusb_open(list[i], &h);
         check(!r, "open", r ? libusb_error_name(r) : NULL);
         if (r)
@@ -118,6 +157,43 @@ static void hold_tests(libusb_device_handle *h)
         free(t[i]->buffer);
         libusb_free_transfer(t[i]);
     }
+}
+
+static double g_handler_returned;
+
+static void *event_thread(void *arg)
+{
+    struct timeval tv = {5, 0};
+
+    (void)arg;
+    libusb_handle_events_timeout_completed(g_ctx, &tv, NULL);
+    g_handler_returned = now();
+    return NULL;
+}
+
+/* The lower-level event lock API, and an idle event handler returning when interrupted. */
+static void event_tests(void)
+{
+    struct timeval zero = {0, 0};
+    char detail[64];
+    pthread_t th;
+    double t0;
+    int r = libusb_try_lock_events(g_ctx);
+
+    check(!r && libusb_event_handler_active(g_ctx) && !libusb_handle_events_locked(g_ctx, &zero), "event lock", NULL);
+    if (!r)
+        libusb_unlock_events(g_ctx);
+    check(!libusb_event_handler_active(g_ctx), "event lock released", NULL);
+    t0 = now();
+    if (pthread_create(&th, NULL, event_thread, NULL)) {
+        check(0, "interrupt event handler", "cannot start a thread");
+        return;
+    }
+    usleep(50000);
+    libusb_interrupt_event_handler(g_ctx);
+    pthread_join(th, NULL);
+    snprintf(detail, sizeof detail, "returned after %.0f ms", (g_handler_returned - t0) * 1e3);
+    check(g_handler_returned - t0 < 1, "interrupt event handler", detail);
 }
 
 static void basic_tests(libusb_device_handle *h)
@@ -257,6 +333,7 @@ int main(int argc, char **argv)
     }
     basic_tests(h);
     hold_tests(h);
+    event_tests();
     latency_tests(h);
     stream_test(h, 1, 0, secs);
     stream_test(h, 0, 1, secs);

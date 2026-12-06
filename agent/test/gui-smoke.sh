@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # GUI smoke test without hardware or UAC: runs wsl2usb-gui.exe unelevated with
-# the emulated device, then checks that ticking offers the device to WSL, that
-# WSL can attach it, that unticking takes it back, that closing the window gives
-# attached devices back, and that an unelevated GUI cannot change the saved
-# choices (they live in HKLM). Run from WSL with sudo and the patched
+# the emulated device, then checks that a second start leaves the running window
+# alone, that ticking offers the device to WSL, that WSL can attach it, that
+# unticking takes it back, that closing the window gives attached devices back,
+# and that an unelevated GUI cannot change the saved choices (they live in HKLM). Run from WSL with sudo and the patched
 # usbip-core/vhci-hcd loaded (README).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -48,6 +48,11 @@ ctl wait emu-1 Windows 1 >/dev/null
 for _ in $(seq 25); do ctl status | grep -q '^Serving WSL VM' && break; sleep 0.2; done
 ctl status | grep -q '^Serving WSL VM' || fail "not listening"
 offered && fail "emu-1 offered before ticking"
+
+step "second start: shows the running window and exits"
+timeout 10 "$root/agent/wsl2usb-gui.exe" --no-elevate --emulate --vmid "$(wslinfo --vm-id -n)" 2>>"$log" ||
+    fail "second start: exit code $?"
+ctl status | grep -q '^Serving WSL VM' || fail "first window stopped serving"
 
 step "tick: offered to WSL"
 ctl tick emu-1 on

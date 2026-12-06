@@ -1,14 +1,22 @@
 /*
  * fastusb: a drop-in libusb-1.0.so.0 for WSL that runs libusb calls on the
  * Windows agent through shared memory (the wsl2usb fast path, see
- * common/fastpath_proto.h) instead of through usbfs and USB/IP:
+ * common/fastpath_proto.h) instead of through usbfs and USB/IP. `wsl2usb up`
+ * installs it as the distribution's libusb, so every libusb program uses it;
+ * a build in this tree also works on its own:
  *
- *   sudo linux/wsl2usb fastpath                           # once per boot
  *   LD_LIBRARY_PATH=<repo>/linux/fastpath uhd_usrp_probe --args type=b200
  *
- * It covers what UHD 4.8 calls plus the common helpers around it.
- * Isochronous and bulk-stream transfers, hotplug, poll-fd integration and
- * configuration descriptors are not available.
+ * It exports every function of the libusb it is built against (linux/Makefile
+ * checks), so any libusb program loads. Devices, their device and
+ * configuration descriptors, and control, bulk and interrupt transfers work.
+ * Isochronous and bulk-stream transfers, hotplug, poll-fd integration, BOS
+ * descriptors and alternate settings other than 0 are not available; those
+ * calls fail the way libusb does where a platform lacks them.
+ *
+ * The library connects to the agent at the first device list, not in
+ * libusb_init(): loading it costs nothing, and a program that started before
+ * the agent finds it on a later list. Without the agent there are no devices.
  *
  * Events work like libusb's: one thread at a time handles them, takes
  * completions from the shared ring and runs the transfer callbacks; a
@@ -34,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -44,6 +53,8 @@
 #define CLS_MAX 25                 /* ... to 32 MiB (FP_MAX_TRANSFER) */
 #define WAIT_SLICE_NS 10000000ull  /* a synchronous call handles events in 10 ms slices */
 #define POST_WAIT_NS 5000000000ull /* longest wait for room in the request ring */
+#define RETRY_NS 5000000000ull     /* fewest nanoseconds between attempts to reach the agent */
+#define CONNECT_TIMEOUT_MS 500     /* the agent answers a connection in about a millisecond */
 
 _Static_assert((int)FP_ST_OVERFLOW == (int)LIBUSB_TRANSFER_OVERFLOW &&
                    (int)FP_ST_NO_DEVICE == (int)LIBUSB_TRANSFER_NO_DEVICE,
@@ -61,6 +72,8 @@ struct libusb_context {
 struct libusb_device {
     int refs;
     fp_dev_t info;
+    uint16_t cfg_len;
+    uint8_t cfg[]; /* configuration descriptor 0, cfg_len bytes */
 };
 
 struct libusb_device_handle {
@@ -119,10 +132,15 @@ static struct {
     pthread_mutex_t wait_lock; /* with ev_cond: an event round finished */
     pthread_cond_t ev_cond;
     pthread_mutex_t list_lock; /* the section's device table */
+    int wake_fd;               /* eventfd: libusb_interrupt_event_handler() wakes the event handler */
+    int interrupted;
+    uint64_t last_try;         /* init_lock: when the library last tried to reach the agent */
+    int told;                  /* why the agent cannot be reached was printed */
 } g = {
     .init_lock = PTHREAD_MUTEX_INITIALIZER,
     .conn = -1,
     .shm = -1,
+    .wake_fd = -1,
     .req_lock = PTHREAD_MUTEX_INITIALIZER,
     .lock = PTHREAD_MUTEX_INITIALIZER,
     .ev_lock = PTHREAD_MUTEX_INITIALIZER,
@@ -146,6 +164,18 @@ static void warn(const char *fmt, ...)
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
+}
+
+static void cannot_connect(const char *fmt, ...) /* the first reason only: a program may list devices often */
+{
+    va_list ap;
+    if (g.told++)
+        return;
+    fputs("wsl2usb fast path: ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputs("; no USB devices listed\n", stderr);
 }
 
 /* ---- connection ------------------------------------------------------------------------ */
@@ -191,11 +221,12 @@ static void fp_disconnect(void)
     }
 }
 
-static int fp_connect(void)
+static int fp_connect(void) /* init_lock and ev_lock */
 {
     struct sockaddr_vm a = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = WSL2USB_VSOCK_PORT};
+    struct timeval limit = {0, CONNECT_TIMEOUT_MS * 1000};
     struct op_common req = {htons(USBIP_VERSION), htons(OP_REQ_FASTPATH), 0}, rep;
-    const char *dir = getenv("WSL2USB_SHM_DIR");
+    const char *dir = secure_getenv("WSL2USB_SHM_DIR"); /* not from the caller of a setuid program */
     fp_hello_t hello;
     uint64_t rnd;
     char path[512];
@@ -210,14 +241,14 @@ static int fp_connect(void)
     snprintf(path, sizeof path, "%s/%s", dir, hello.name);
     g.shm = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (g.shm < 0 || fallocate(g.shm, 0, 0, FP_SECTION_SIZE)) { /* sections take their size from fallocate */
-        warn("cannot create %s: %s (mount WSLg's share with `sudo wsl2usb fastpath`)", path, strerror(errno));
+        cannot_connect("no shared memory at %s (%s): run `wsl2usb up`", path, strerror(errno));
         fp_disconnect();
         return -1;
     }
     g.base = mmap(NULL, FP_SECTION_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, g.shm, 0);
     if (g.base == MAP_FAILED) {
         g.base = NULL;
-        warn("cannot map %s: %s", path, strerror(errno));
+        cannot_connect("cannot map %s: %s", path, strerror(errno));
         fp_disconnect();
         return -1;
     }
@@ -231,14 +262,17 @@ static int fp_connect(void)
     fp_store(&g.ctl->magic.v, FP_MAGIC);
 
     g.conn = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (g.conn >= 0) /* without an agent, connect() otherwise takes 2 s to give up */
+        setsockopt(g.conn, AF_VSOCK, SO_VM_SOCKETS_CONNECT_TIMEOUT, &limit, sizeof limit);
     if (g.conn < 0 || connect(g.conn, (struct sockaddr *)&a, sizeof a)) {
-        warn("cannot reach wsl2usb-agent on vsock port %u: %s", WSL2USB_VSOCK_PORT, strerror(errno));
+        cannot_connect("cannot reach wsl2usb on Windows (%s): run `wsl2usb up`", strerror(errno));
         fp_disconnect();
         return -1;
     }
     if (send_all(&req, sizeof req) || send_all(&hello, sizeof hello) || recv_all(&rep, sizeof rep) ||
         ntohs(rep.code) != OP_REP_FASTPATH || rep.status) {
-        warn("the agent refused the fast path (too old, or it cannot open the section; see its log)");
+        cannot_connect("wsl2usb on Windows refused the fast path (an older version, or it cannot open the section; "
+                       "see its log)");
         fp_disconnect();
         return -1;
     }
@@ -453,16 +487,24 @@ static void connection_lost(void)
     }
 }
 
-/* Sleep until the agent writes a wake-up byte, `deadline`, or 100 ms. ev_lock. */
-static void sleep_for_completions(uint64_t deadline)
+static int wait_ms(uint64_t deadline) /* until deadline, at most 100 ms */
 {
-    struct pollfd p = {g.conn, POLLIN, 0};
     uint64_t now = now_ns();
     int ms = deadline <= now ? 0 : (int)((deadline - now + 999999) / 1000000);
+    return ms < 100 ? ms : 100;
+}
+
+/* Sleep until the agent writes a wake-up byte, an interrupt, `deadline`, or 100 ms. ev_lock. */
+static void sleep_for_completions(uint64_t deadline)
+{
+    struct pollfd p[2] = {{g.conn, POLLIN, 0}, {g.wake_fd, POLLIN, 0}};
+    eventfd_t v;
 
     fp_store(&g.ctl->cli_sleeping.v, 1);
     fp_fence();
-    if (fp_load(&g.ctl->cpl_head.v) == g.cpl_tail && poll(&p, 1, ms < 100 ? ms : 100) > 0) {
+    if (fp_load(&g.ctl->cpl_head.v) == g.cpl_tail && poll(p, 2, wait_ms(deadline)) > 0 && p[1].revents)
+        eventfd_read(g.wake_fd, &v); /* libusb_interrupt_event_handler() set g.interrupted first */
+    if (p[0].revents) {
         char buf[64];
         ssize_t k;
         while ((k = recv(g.conn, buf, sizeof buf, MSG_DONTWAIT)) > 0)
@@ -488,7 +530,8 @@ static void handle_events(uint64_t deadline, int *done)
                 return;
             busy = now_ns();
         }
-        if ((done && __atomic_load_n(done, __ATOMIC_ACQUIRE)) || g.dead || now_ns() >= deadline)
+        if ((done && __atomic_load_n(done, __ATOMIC_ACQUIRE)) || g.dead || now_ns() >= deadline ||
+            __atomic_exchange_n(&g.interrupted, 0, __ATOMIC_ACQ_REL))
             return;
         if (now_ns() - busy < FP_SPIN_NS) {
             fp_relax();
@@ -499,6 +542,17 @@ static void handle_events(uint64_t deadline, int *done)
     }
 }
 
+/* Nothing can complete (no agent): wait like an idle event loop, at most 100 ms; an interrupt ends it. */
+static void idle_wait(uint64_t deadline)
+{
+    struct pollfd p = {g.wake_fd, POLLIN, 0};
+    eventfd_t v;
+
+    if (poll(&p, 1, wait_ms(deadline)) > 0)
+        eventfd_read(g.wake_fd, &v);
+    __atomic_store_n(&g.interrupted, 0, __ATOMIC_RELEASE);
+}
+
 static void round_done(void)
 {
     pthread_mutex_lock(&g.wait_lock);
@@ -506,7 +560,7 @@ static void round_done(void)
     pthread_mutex_unlock(&g.wait_lock);
 }
 
-static void await_round(uint64_t ns) /* another thread handles events: wait for its round */
+static struct timespec realtime_in(uint64_t ns) /* for pthread_cond_timedwait() */
 {
     struct timespec ts;
 
@@ -517,6 +571,13 @@ static void await_round(uint64_t ns) /* another thread handles events: wait for 
         ts.tv_sec++;
         ts.tv_nsec -= 1000000000;
     }
+    return ts;
+}
+
+static void await_round(uint64_t ns) /* another thread handles events: wait for its round */
+{
+    struct timespec ts = realtime_in(ns);
+
     pthread_mutex_lock(&g.wait_lock);
     pthread_cond_timedwait(&g.ev_cond, &g.wait_lock, &ts);
     pthread_mutex_unlock(&g.wait_lock);
@@ -542,7 +603,7 @@ static int call(fp_req_t *r, waiter_t *w)
     int kind, err;
 
     memset(w, 0, sizeof *w);
-    if (g.dead)
+    if (g.dead || !g.base)
         return LIBUSB_ERROR_NO_DEVICE;
     if (!(r->tag = slot_alloc(SLOT_WAIT, w)))
         return LIBUSB_ERROR_NO_MEM;
@@ -561,14 +622,12 @@ int LIBUSB_CALL libusb_init(libusb_context **ctx)
     int r = 0;
 
     pthread_mutex_lock(&g.init_lock);
-    if (!g.users && fp_connect())
+    if (g.wake_fd < 0 && (g.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) < 0)
         r = LIBUSB_ERROR_OTHER;
     else if (ctx && !(*ctx = calloc(1, sizeof **ctx)))
         r = LIBUSB_ERROR_NO_MEM;
     else
         g.users++;
-    if (r && !g.users && g.conn >= 0)
-        fp_disconnect();
     pthread_mutex_unlock(&g.init_lock);
     return r;
 }
@@ -583,8 +642,12 @@ void LIBUSB_CALL libusb_exit(libusb_context *ctx)
 {
     pthread_mutex_lock(&g.init_lock);
     free(ctx);
-    if (g.users && !--g.users)
+    if (g.users && !--g.users) {
         fp_disconnect();
+        close(g.wake_fd);
+        g.wake_fd = -1;
+        g.last_try = 0;
+    }
     pthread_mutex_unlock(&g.init_lock);
 }
 
@@ -642,6 +705,20 @@ const char *LIBUSB_CALL libusb_strerror(int errcode)
     return libusb_error_name(errcode);
 }
 
+/* Connect at the first device list (see the top of the file); one attempt per RETRY_NS. */
+static int connected(void)
+{
+    pthread_mutex_lock(&g.init_lock);
+    if (!g.base && g.users && (!g.last_try || now_ns() - g.last_try >= RETRY_NS)) {
+        g.last_try = now_ns();
+        pthread_mutex_lock(&g.ev_lock); /* an event handler must not see a half-made connection */
+        fp_connect();
+        pthread_mutex_unlock(&g.ev_lock);
+    }
+    pthread_mutex_unlock(&g.init_lock);
+    return g.base != NULL;
+}
+
 ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *ctx, libusb_device ***list)
 {
     libusb_device **devs;
@@ -650,6 +727,8 @@ ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *ctx, libusb_device **
     int n, st;
 
     (void)ctx;
+    if (!connected() || g.dead) /* no agent: no devices, like a machine with nothing plugged in */
+        return (*list = calloc(1, sizeof **list)) ? 0 : LIBUSB_ERROR_NO_MEM;
     memset(&r, 0, sizeof r);
     r.op = FP_OP_LIST;
     pthread_mutex_lock(&g.list_lock);
@@ -663,7 +742,8 @@ ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *ctx, libusb_device **
         return LIBUSB_ERROR_NO_MEM;
     }
     for (int i = 0; i < n; i++) {
-        if (!(devs[i] = calloc(1, sizeof **devs))) {
+        uint16_t len = g.devs[i].cfg_len <= FP_CFG_SIZE ? g.devs[i].cfg_len : 0;
+        if (!(devs[i] = calloc(1, sizeof **devs + len))) {
             pthread_mutex_unlock(&g.list_lock);
             libusb_free_device_list(devs, 1);
             return LIBUSB_ERROR_NO_MEM;
@@ -671,6 +751,8 @@ ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *ctx, libusb_device **
         devs[i]->refs = 1;
         memcpy(&devs[i]->info, &g.devs[i], sizeof devs[i]->info);
         devs[i]->info.busid[sizeof devs[i]->info.busid - 1] = 0;
+        devs[i]->cfg_len = len;
+        memcpy(devs[i]->cfg, g.base + FP_CFG_OFF + (size_t)i * FP_CFG_SIZE, len);
     }
     pthread_mutex_unlock(&g.list_lock);
     *list = devs;
@@ -737,6 +819,346 @@ uint8_t LIBUSB_CALL libusb_get_device_address(libusb_device *dev)
 int LIBUSB_CALL libusb_get_device_speed(libusb_device *dev)
 {
     return dev->info.speed;
+}
+
+int LIBUSB_CALL libusb_get_port_numbers(libusb_device *dev, uint8_t *port_numbers, int port_numbers_len)
+{
+    if (port_numbers_len <= 0)
+        return LIBUSB_ERROR_INVALID_PARAM;
+    port_numbers[0] = dev->info.port; /* the agent knows the hub port, not the whole path from the root */
+    return 1;
+}
+
+int LIBUSB_CALL libusb_get_port_path(libusb_context *ctx, libusb_device *dev, uint8_t *path, uint8_t path_length)
+{
+    (void)ctx;
+    return libusb_get_port_numbers(dev, path, path_length);
+}
+
+libusb_device *LIBUSB_CALL libusb_get_parent(libusb_device *dev)
+{
+    (void)dev;
+    return NULL; /* hubs are not listed */
+}
+
+/* ---- configuration descriptors ------------------------------------------------------------- */
+
+/* Parsed like libusb does: interfaces in order, each with its alternate
+ * settings and their endpoints; the class- and vendor-specific descriptors
+ * that follow an item become its `extra` bytes. The bytes come from the
+ * device, so every length is checked; malformed input ends the parse and
+ * keeps what came before it. */
+typedef struct {
+    const uint8_t *p;
+    int len, pos, err;
+} parse_t;
+
+static int at(const parse_t *ps, uint8_t type, int min) /* a well-formed `type` descriptor at pos? */
+{
+    const uint8_t *d = ps->p + ps->pos;
+    return ps->len - ps->pos >= min && d[0] >= min && d[0] <= ps->len - ps->pos && d[1] == type;
+}
+
+static void take_extra(parse_t *ps, const unsigned char **extra, int *extra_length) /* appends */
+{
+    int start = ps->pos, n;
+    unsigned char *e;
+
+    while (ps->len - ps->pos >= 2 && ps->p[ps->pos] >= 2 && ps->p[ps->pos] <= ps->len - ps->pos) {
+        uint8_t type = ps->p[ps->pos + 1];
+        if (type == LIBUSB_DT_DEVICE || type == LIBUSB_DT_CONFIG || type == LIBUSB_DT_INTERFACE ||
+            type == LIBUSB_DT_ENDPOINT)
+            break;
+        ps->pos += ps->p[ps->pos];
+    }
+    if (!(n = ps->pos - start))
+        return;
+    if (!(e = realloc((void *)*extra, (size_t)(*extra_length + n)))) {
+        ps->err = LIBUSB_ERROR_NO_MEM;
+        return;
+    }
+    memcpy(e + *extra_length, ps->p + start, (size_t)n);
+    *extra = e;
+    *extra_length += n;
+}
+
+static void parse_endpoints(parse_t *ps, struct libusb_interface_descriptor *alt)
+{
+    struct libusb_endpoint_descriptor *eps = calloc(alt->bNumEndpoints, sizeof *eps);
+    int n = 0;
+
+    if (!eps) {
+        ps->err = LIBUSB_ERROR_NO_MEM;
+        alt->bNumEndpoints = 0;
+        return;
+    }
+    alt->endpoint = eps;
+    for (; n < alt->bNumEndpoints && !ps->err && at(ps, LIBUSB_DT_ENDPOINT, LIBUSB_DT_ENDPOINT_SIZE); n++) {
+        const uint8_t *d = ps->p + ps->pos;
+        struct libusb_endpoint_descriptor *ep = &eps[n];
+        ep->bLength = d[0];
+        ep->bDescriptorType = d[1];
+        ep->bEndpointAddress = d[2];
+        ep->bmAttributes = d[3];
+        ep->wMaxPacketSize = (uint16_t)(d[4] | d[5] << 8);
+        ep->bInterval = d[6];
+        if (d[0] >= LIBUSB_DT_ENDPOINT_AUDIO_SIZE) {
+            ep->bRefresh = d[7];
+            ep->bSynchAddress = d[8];
+        }
+        ps->pos += d[0];
+        take_extra(ps, &ep->extra, &ep->extra_length);
+    }
+    alt->bNumEndpoints = (uint8_t)n;
+}
+
+static void parse_interface(parse_t *ps, struct libusb_interface *itf) /* its alternate settings */
+{
+    while (!ps->err && at(ps, LIBUSB_DT_INTERFACE, LIBUSB_DT_INTERFACE_SIZE) &&
+           (!itf->num_altsetting || ps->p[ps->pos + 2] == itf->altsetting[0].bInterfaceNumber)) {
+        const uint8_t *d = ps->p + ps->pos;
+        struct libusb_interface_descriptor *alts, *a;
+
+        if (!(alts = realloc((void *)itf->altsetting, (size_t)(itf->num_altsetting + 1) * sizeof *alts))) {
+            ps->err = LIBUSB_ERROR_NO_MEM;
+            return;
+        }
+        itf->altsetting = alts;
+        a = &alts[itf->num_altsetting++];
+        memset(a, 0, sizeof *a);
+        a->bLength = d[0];
+        a->bDescriptorType = d[1];
+        a->bInterfaceNumber = d[2];
+        a->bAlternateSetting = d[3];
+        a->bNumEndpoints = d[4];
+        a->bInterfaceClass = d[5];
+        a->bInterfaceSubClass = d[6];
+        a->bInterfaceProtocol = d[7];
+        a->iInterface = d[8];
+        ps->pos += d[0];
+        take_extra(ps, &a->extra, &a->extra_length);
+        if (a->bNumEndpoints && !ps->err)
+            parse_endpoints(ps, a);
+    }
+}
+
+void LIBUSB_CALL libusb_free_config_descriptor(struct libusb_config_descriptor *config)
+{
+    if (!config)
+        return;
+    for (int i = 0; config->interface && i < config->bNumInterfaces; i++) {
+        const struct libusb_interface *itf = &config->interface[i];
+        for (int a = 0; a < itf->num_altsetting; a++) {
+            const struct libusb_interface_descriptor *alt = &itf->altsetting[a];
+            for (int e = 0; alt->endpoint && e < alt->bNumEndpoints; e++)
+                free((void *)alt->endpoint[e].extra);
+            free((void *)alt->endpoint);
+            free((void *)alt->extra);
+        }
+        free((void *)itf->altsetting);
+    }
+    free((void *)config->interface);
+    free((void *)config->extra);
+    free(config);
+}
+
+static int parse_config(const libusb_device *dev, struct libusb_config_descriptor **config)
+{
+    parse_t ps = {dev->cfg, dev->cfg_len, 0, 0};
+    struct libusb_config_descriptor *c;
+    struct libusb_interface *ifs;
+    int n = 0;
+
+    if (!at(&ps, LIBUSB_DT_CONFIG, LIBUSB_DT_CONFIG_SIZE))
+        return LIBUSB_ERROR_IO;
+    if (!(c = calloc(1, sizeof *c)))
+        return LIBUSB_ERROR_NO_MEM;
+    c->bLength = ps.p[0];
+    c->bDescriptorType = ps.p[1];
+    c->wTotalLength = (uint16_t)(ps.p[2] | ps.p[3] << 8);
+    c->bNumInterfaces = ps.p[4];
+    c->bConfigurationValue = ps.p[5];
+    c->iConfiguration = ps.p[6];
+    c->bmAttributes = ps.p[7];
+    c->MaxPower = ps.p[8];
+    if (c->wTotalLength < ps.len)
+        ps.len = c->wTotalLength;
+    ps.pos = ps.p[0];
+    if (!(ifs = calloc(c->bNumInterfaces ? c->bNumInterfaces : 1, sizeof *ifs))) {
+        free(c);
+        return LIBUSB_ERROR_NO_MEM;
+    }
+    c->interface = ifs;
+    for (; n < c->bNumInterfaces && !ps.err; n++) {
+        take_extra(&ps, &c->extra, &c->extra_length);
+        parse_interface(&ps, &ifs[n]);
+        if (!ifs[n].num_altsetting)
+            break;
+    }
+    c->bNumInterfaces = (uint8_t)n;
+    if (ps.err) {
+        libusb_free_config_descriptor(c);
+        return ps.err;
+    }
+    *config = c;
+    return LIBUSB_SUCCESS;
+}
+
+int LIBUSB_CALL libusb_get_config_descriptor(libusb_device *dev, uint8_t config_index,
+                                             struct libusb_config_descriptor **config)
+{
+    if (config_index != 0 || !dev->cfg_len) /* the agent reads configuration 0 from the hub */
+        return LIBUSB_ERROR_NOT_FOUND;
+    return parse_config(dev, config);
+}
+
+int LIBUSB_CALL libusb_get_config_descriptor_by_value(libusb_device *dev, uint8_t bConfigurationValue,
+                                                      struct libusb_config_descriptor **config)
+{
+    if (dev->cfg_len < LIBUSB_DT_CONFIG_SIZE || dev->cfg[5] != bConfigurationValue)
+        return LIBUSB_ERROR_NOT_FOUND;
+    return parse_config(dev, config);
+}
+
+int LIBUSB_CALL libusb_get_active_config_descriptor(libusb_device *dev, struct libusb_config_descriptor **config)
+{
+    if (!dev->info.config) /* unconfigured */
+        return LIBUSB_ERROR_NOT_FOUND;
+    return libusb_get_config_descriptor_by_value(dev, dev->info.config, config);
+}
+
+int LIBUSB_CALL libusb_get_ss_endpoint_companion_descriptor(libusb_context *ctx,
+                                                            const struct libusb_endpoint_descriptor *endpoint,
+                                                            struct libusb_ss_endpoint_companion_descriptor **ep_comp)
+{
+    parse_t ps = {endpoint->extra, endpoint->extra_length, 0, 0};
+
+    (void)ctx;
+    while (ps.len - ps.pos >= 2 && ps.p[ps.pos] >= 2 && ps.p[ps.pos] <= ps.len - ps.pos) {
+        if (at(&ps, LIBUSB_DT_SS_ENDPOINT_COMPANION, LIBUSB_DT_SS_ENDPOINT_COMPANION_SIZE)) {
+            const uint8_t *d = ps.p + ps.pos;
+            struct libusb_ss_endpoint_companion_descriptor *c = malloc(sizeof *c);
+            if (!c)
+                return LIBUSB_ERROR_NO_MEM;
+            c->bLength = d[0];
+            c->bDescriptorType = d[1];
+            c->bMaxBurst = d[2];
+            c->bmAttributes = d[3];
+            c->wBytesPerInterval = (uint16_t)(d[4] | d[5] << 8);
+            *ep_comp = c;
+            return LIBUSB_SUCCESS;
+        }
+        ps.pos += ps.p[ps.pos];
+    }
+    return LIBUSB_ERROR_NOT_FOUND;
+}
+
+void LIBUSB_CALL libusb_free_ss_endpoint_companion_descriptor(struct libusb_ss_endpoint_companion_descriptor *ep_comp)
+{
+    free(ep_comp);
+}
+
+int LIBUSB_CALL libusb_get_interface_association_descriptors(
+    libusb_device *dev, uint8_t config_index, struct libusb_interface_association_descriptor_array **iad_array)
+{
+    parse_t ps = {dev->cfg, dev->cfg_len, 0, 0};
+    struct libusb_interface_association_descriptor_array *arr;
+    struct libusb_interface_association_descriptor *iads = NULL;
+    int n = 0;
+
+    if (config_index != 0 || !at(&ps, LIBUSB_DT_CONFIG, LIBUSB_DT_CONFIG_SIZE))
+        return LIBUSB_ERROR_NOT_FOUND;
+    if (!(arr = calloc(1, sizeof *arr)))
+        return LIBUSB_ERROR_NO_MEM;
+    for (; ps.len - ps.pos >= 2 && ps.p[ps.pos] >= 2 && ps.p[ps.pos] <= ps.len - ps.pos; ps.pos += ps.p[ps.pos]) {
+        const uint8_t *d = ps.p + ps.pos;
+        struct libusb_interface_association_descriptor *more;
+        if (!at(&ps, LIBUSB_DT_INTERFACE_ASSOCIATION, LIBUSB_DT_INTERFACE_ASSOCIATION_SIZE))
+            continue;
+        if (!(more = realloc(iads, (size_t)(n + 1) * sizeof *iads))) {
+            free(iads);
+            free(arr);
+            return LIBUSB_ERROR_NO_MEM;
+        }
+        iads = more;
+        memcpy(&iads[n++], d, LIBUSB_DT_INTERFACE_ASSOCIATION_SIZE); /* eight byte fields in descriptor order */
+    }
+    arr->iad = iads;
+    arr->length = n;
+    *iad_array = arr;
+    return LIBUSB_SUCCESS;
+}
+
+int LIBUSB_CALL libusb_get_active_interface_association_descriptors(
+    libusb_device *dev, struct libusb_interface_association_descriptor_array **iad_array)
+{
+    if (!dev->info.config || dev->cfg_len < LIBUSB_DT_CONFIG_SIZE || dev->cfg[5] != dev->info.config)
+        return LIBUSB_ERROR_NOT_FOUND;
+    return libusb_get_interface_association_descriptors(dev, 0, iad_array);
+}
+
+void LIBUSB_CALL libusb_free_interface_association_descriptors(
+    struct libusb_interface_association_descriptor_array *iad_array)
+{
+    if (iad_array)
+        free((void *)iad_array->iad);
+    free(iad_array);
+}
+
+/* wMaxPacketSize (iso = 0) or the bytes per service interval (iso = 1) of an
+ * endpoint in the active configuration; iface/alt < 0 match any. */
+static int packet_size(libusb_device *dev, int iface, int alt, unsigned char endpoint, int iso)
+{
+    struct libusb_config_descriptor *c;
+    int r = libusb_get_active_config_descriptor(dev, &c);
+
+    if (r)
+        return r;
+    r = LIBUSB_ERROR_NOT_FOUND;
+    for (int i = 0; i < c->bNumInterfaces && r == LIBUSB_ERROR_NOT_FOUND; i++) {
+        for (int a = 0; a < c->interface[i].num_altsetting && r == LIBUSB_ERROR_NOT_FOUND; a++) {
+            const struct libusb_interface_descriptor *d = &c->interface[i].altsetting[a];
+            if ((iface >= 0 && d->bInterfaceNumber != iface) || (alt >= 0 && d->bAlternateSetting != alt))
+                continue;
+            for (int e = 0; e < d->bNumEndpoints && r == LIBUSB_ERROR_NOT_FOUND; e++) {
+                const struct libusb_endpoint_descriptor *ep = &d->endpoint[e];
+                struct libusb_ss_endpoint_companion_descriptor *comp;
+                int type = ep->bmAttributes & 3;
+                if (ep->bEndpointAddress != endpoint)
+                    continue;
+                if (!iso) {
+                    r = ep->wMaxPacketSize;
+                } else if (dev->info.speed >= LIBUSB_SPEED_SUPER &&
+                           !libusb_get_ss_endpoint_companion_descriptor(NULL, ep, &comp)) {
+                    r = comp->wBytesPerInterval;
+                    free(comp);
+                } else { /* wMaxPacketSize: bits 0-10 the size, 11-12 extra packets per microframe */
+                    r = ep->wMaxPacketSize & 0x7FF;
+                    if (type == LIBUSB_ENDPOINT_TRANSFER_TYPE_ISOCHRONOUS ||
+                        type == LIBUSB_ENDPOINT_TRANSFER_TYPE_INTERRUPT)
+                        r *= 1 + (ep->wMaxPacketSize >> 11 & 3);
+                }
+            }
+        }
+    }
+    libusb_free_config_descriptor(c);
+    return r;
+}
+
+int LIBUSB_CALL libusb_get_max_packet_size(libusb_device *dev, unsigned char endpoint)
+{
+    return packet_size(dev, -1, -1, endpoint, 0);
+}
+
+int LIBUSB_CALL libusb_get_max_iso_packet_size(libusb_device *dev, unsigned char endpoint)
+{
+    return packet_size(dev, -1, -1, endpoint, 1);
+}
+
+int LIBUSB_CALL libusb_get_max_alt_packet_size(libusb_device *dev, int interface_number, int alternate_setting,
+                                               unsigned char endpoint)
+{
+    return packet_size(dev, interface_number, alternate_setting, endpoint, 1);
 }
 
 /* ---- device handles --------------------------------------------------------------------- */
@@ -978,21 +1400,25 @@ int LIBUSB_CALL libusb_cancel_transfer(struct libusb_transfer *transfer)
     return fp_post(&r) ? LIBUSB_ERROR_NOT_FOUND : LIBUSB_SUCCESS; /* completes as LIBUSB_TRANSFER_CANCELLED */
 }
 
+static uint64_t tv_ns(const struct timeval *tv) /* an event-handling timeout; none: 60 s */
+{
+    return tv ? (uint64_t)tv->tv_sec * 1000000000ull + (uint64_t)tv->tv_usec * 1000ull : 60000000000ull;
+}
+
 int LIBUSB_CALL libusb_handle_events_timeout_completed(libusb_context *ctx, struct timeval *tv, int *completed)
 {
-    uint64_t now = now_ns(), deadline;
+    uint64_t now = now_ns(), deadline = now + tv_ns(tv);
 
     (void)ctx;
-    deadline = now + (tv ? (uint64_t)tv->tv_sec * 1000000000ull + (uint64_t)tv->tv_usec * 1000ull : 60000000000ull);
     if (completed && __atomic_load_n(completed, __ATOMIC_ACQUIRE))
         return LIBUSB_SUCCESS;
     if (pthread_mutex_trylock(&g.ev_lock)) {
         await_round(deadline - now); /* another thread handles events */
         return LIBUSB_SUCCESS;
     }
-    if (g.dead) { /* nothing will ever complete: do not let event loops spin */
+    if (g.dead || !g.base) { /* nothing will ever complete: do not let event loops spin */
         pthread_mutex_unlock(&g.ev_lock);
-        usleep((useconds_t)((deadline - now) / 1000 < 100000 ? (deadline - now) / 1000 : 100000));
+        idle_wait(deadline);
         return LIBUSB_SUCCESS;
     }
     handle_events(deadline, completed);
@@ -1021,6 +1447,113 @@ int LIBUSB_CALL libusb_get_next_timeout(libusb_context *ctx, struct timeval *tv)
 {
     (void)ctx, (void)tv;
     return 0; /* the agent runs transfer timeouts */
+}
+
+void LIBUSB_CALL libusb_interrupt_event_handler(libusb_context *ctx)
+{
+    (void)ctx;
+    __atomic_store_n(&g.interrupted, 1, __ATOMIC_RELEASE);
+    if (g.wake_fd >= 0)
+        eventfd_write(g.wake_fd, 1);
+}
+
+/* The lower-level event API maps onto the library's own locks: ev_lock is
+ * libusb's event lock, wait_lock and ev_cond its event waiters lock and
+ * condition. */
+int LIBUSB_CALL libusb_try_lock_events(libusb_context *ctx)
+{
+    (void)ctx;
+    return pthread_mutex_trylock(&g.ev_lock) ? 1 : 0;
+}
+
+void LIBUSB_CALL libusb_lock_events(libusb_context *ctx)
+{
+    (void)ctx;
+    pthread_mutex_lock(&g.ev_lock);
+}
+
+void LIBUSB_CALL libusb_unlock_events(libusb_context *ctx)
+{
+    (void)ctx;
+    pthread_mutex_unlock(&g.ev_lock);
+    round_done();
+}
+
+int LIBUSB_CALL libusb_event_handling_ok(libusb_context *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+int LIBUSB_CALL libusb_event_handler_active(libusb_context *ctx)
+{
+    (void)ctx;
+    if (pthread_mutex_trylock(&g.ev_lock))
+        return 1;
+    pthread_mutex_unlock(&g.ev_lock);
+    return 0;
+}
+
+void LIBUSB_CALL libusb_lock_event_waiters(libusb_context *ctx)
+{
+    (void)ctx;
+    pthread_mutex_lock(&g.wait_lock);
+}
+
+void LIBUSB_CALL libusb_unlock_event_waiters(libusb_context *ctx)
+{
+    (void)ctx;
+    pthread_mutex_unlock(&g.wait_lock);
+}
+
+int LIBUSB_CALL libusb_wait_for_event(libusb_context *ctx, struct timeval *tv)
+{
+    struct timespec ts;
+
+    (void)ctx;
+    if (!tv) {
+        pthread_cond_wait(&g.ev_cond, &g.wait_lock);
+        return 0;
+    }
+    ts = realtime_in(tv_ns(tv));
+    return pthread_cond_timedwait(&g.ev_cond, &g.wait_lock, &ts) == ETIMEDOUT;
+}
+
+int LIBUSB_CALL libusb_handle_events_locked(libusb_context *ctx, struct timeval *tv)
+{
+    uint64_t deadline = now_ns() + tv_ns(tv);
+
+    (void)ctx;
+    if (g.dead || !g.base)
+        idle_wait(deadline);
+    else
+        handle_events(deadline, NULL);
+    return LIBUSB_SUCCESS;
+}
+
+/* No poll-fd integration: completions arrive through shared memory, which no
+ * file descriptor reports. Callers fall back to calling libusb_handle_events*(). */
+const struct libusb_pollfd **LIBUSB_CALL libusb_get_pollfds(libusb_context *ctx)
+{
+    (void)ctx;
+    return NULL;
+}
+
+void LIBUSB_CALL libusb_free_pollfds(const struct libusb_pollfd **pollfds)
+{
+    free((void *)pollfds);
+}
+
+void LIBUSB_CALL libusb_set_pollfd_notifiers(libusb_context *ctx, libusb_pollfd_added_cb added_cb,
+                                             libusb_pollfd_removed_cb removed_cb, void *user_data)
+{
+    (void)ctx, (void)added_cb, (void)removed_cb, (void)user_data;
+}
+
+int LIBUSB_CALL libusb_pollfds_handle_timeouts(libusb_context *ctx)
+{
+    (void)ctx;
+    return 0;
 }
 
 /* ---- synchronous transfers --------------------------------------------------------------------- */
@@ -1139,4 +1672,161 @@ int LIBUSB_CALL libusb_get_string_descriptor_ascii(libusb_device_handle *dev_han
         data[n++] = buf[i + 1] || (buf[i] & 0x80) ? '?' : buf[i];
     data[n] = 0;
     return n;
+}
+
+/* ---- not available on the fast path ------------------------------------------------------ */
+
+/* These fail the way libusb fails where a platform lacks the feature, so
+ * that programs which link them still load and run. */
+
+int LIBUSB_CALL libusb_hotplug_register_callback(libusb_context *ctx, int events, int flags, int vendor_id,
+                                                 int product_id, int dev_class, libusb_hotplug_callback_fn cb_fn,
+                                                 void *user_data, libusb_hotplug_callback_handle *callback_handle)
+{
+    (void)ctx, (void)events, (void)flags, (void)vendor_id, (void)product_id, (void)dev_class, (void)cb_fn;
+    (void)user_data, (void)callback_handle;
+    return LIBUSB_ERROR_NOT_SUPPORTED; /* libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG) is 0 */
+}
+
+void LIBUSB_CALL libusb_hotplug_deregister_callback(libusb_context *ctx, libusb_hotplug_callback_handle callback_handle)
+{
+    (void)ctx, (void)callback_handle;
+}
+
+void *LIBUSB_CALL libusb_hotplug_get_user_data(libusb_context *ctx, libusb_hotplug_callback_handle callback_handle)
+{
+    (void)ctx, (void)callback_handle;
+    return NULL;
+}
+
+int LIBUSB_CALL libusb_alloc_streams(libusb_device_handle *dev_handle, uint32_t num_streams, unsigned char *endpoints,
+                                     int num_endpoints)
+{
+    (void)dev_handle, (void)num_streams, (void)endpoints, (void)num_endpoints;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+int LIBUSB_CALL libusb_free_streams(libusb_device_handle *dev_handle, unsigned char *endpoints, int num_endpoints)
+{
+    (void)dev_handle, (void)endpoints, (void)num_endpoints;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+void LIBUSB_CALL libusb_transfer_set_stream_id(struct libusb_transfer *transfer, uint32_t stream_id)
+{
+    (void)transfer, (void)stream_id;
+}
+
+uint32_t LIBUSB_CALL libusb_transfer_get_stream_id(struct libusb_transfer *transfer)
+{
+    (void)transfer;
+    return 0;
+}
+
+unsigned char *LIBUSB_CALL libusb_dev_mem_alloc(libusb_device_handle *dev_handle, size_t length)
+{
+    (void)dev_handle, (void)length;
+    return NULL; /* callers fall back to their own buffers */
+}
+
+int LIBUSB_CALL libusb_dev_mem_free(libusb_device_handle *dev_handle, unsigned char *buffer, size_t length)
+{
+    (void)dev_handle, (void)buffer, (void)length;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+int LIBUSB_CALL libusb_wrap_sys_device(libusb_context *ctx, intptr_t sys_dev, libusb_device_handle **dev_handle)
+{
+    (void)ctx, (void)sys_dev, (void)dev_handle;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+int LIBUSB_CALL libusb_get_bos_descriptor(libusb_device_handle *dev_handle, struct libusb_bos_descriptor **bos)
+{
+    (void)dev_handle, (void)bos;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+void LIBUSB_CALL libusb_free_bos_descriptor(struct libusb_bos_descriptor *bos)
+{
+    free(bos);
+}
+
+/* Parsers of BOS capabilities, which libusb_get_bos_descriptor() never returns here. */
+int LIBUSB_CALL libusb_get_usb_2_0_extension_descriptor(
+    libusb_context *ctx, struct libusb_bos_dev_capability_descriptor *dev_cap,
+    struct libusb_usb_2_0_extension_descriptor **usb_2_0_extension)
+{
+    (void)ctx, (void)dev_cap, (void)usb_2_0_extension;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+void LIBUSB_CALL libusb_free_usb_2_0_extension_descriptor(struct libusb_usb_2_0_extension_descriptor *usb_2_0_extension)
+{
+    free(usb_2_0_extension);
+}
+
+int LIBUSB_CALL libusb_get_ss_usb_device_capability_descriptor(
+    libusb_context *ctx, struct libusb_bos_dev_capability_descriptor *dev_cap,
+    struct libusb_ss_usb_device_capability_descriptor **ss_usb_device_cap)
+{
+    (void)ctx, (void)dev_cap, (void)ss_usb_device_cap;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+void LIBUSB_CALL libusb_free_ss_usb_device_capability_descriptor(
+    struct libusb_ss_usb_device_capability_descriptor *ss_usb_device_cap)
+{
+    free(ss_usb_device_cap);
+}
+
+int LIBUSB_CALL libusb_get_ssplus_usb_device_capability_descriptor(
+    libusb_context *ctx, struct libusb_bos_dev_capability_descriptor *dev_cap,
+    struct libusb_ssplus_usb_device_capability_descriptor **ssplus_usb_device_cap)
+{
+    (void)ctx, (void)dev_cap, (void)ssplus_usb_device_cap;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+void LIBUSB_CALL libusb_free_ssplus_usb_device_capability_descriptor(
+    struct libusb_ssplus_usb_device_capability_descriptor *ssplus_usb_device_cap)
+{
+    free(ssplus_usb_device_cap);
+}
+
+int LIBUSB_CALL libusb_get_container_id_descriptor(libusb_context *ctx,
+                                                   struct libusb_bos_dev_capability_descriptor *dev_cap,
+                                                   struct libusb_container_id_descriptor **container_id)
+{
+    (void)ctx, (void)dev_cap, (void)container_id;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+void LIBUSB_CALL libusb_free_container_id_descriptor(struct libusb_container_id_descriptor *container_id)
+{
+    free(container_id);
+}
+
+int LIBUSB_CALL libusb_get_platform_descriptor(libusb_context *ctx,
+                                               struct libusb_bos_dev_capability_descriptor *dev_cap,
+                                               struct libusb_platform_descriptor **platform_descriptor)
+{
+    (void)ctx, (void)dev_cap, (void)platform_descriptor;
+    return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
+void LIBUSB_CALL libusb_free_platform_descriptor(struct libusb_platform_descriptor *platform_descriptor)
+{
+    free(platform_descriptor);
+}
+
+int LIBUSB_CALL libusb_setlocale(const char *locale)
+{
+    (void)locale;
+    return LIBUSB_SUCCESS; /* messages are English only */
+}
+
+void LIBUSB_CALL libusb_set_log_cb(libusb_context *ctx, libusb_log_cb cb, int mode)
+{
+    (void)ctx, (void)cb, (void)mode; /* the library logs nothing through libusb */
 }
