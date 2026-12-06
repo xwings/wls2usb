@@ -1,0 +1,43 @@
+--- a/drivers/usb/usbip/usbip_common.c	2026-12-05 15:03:26.479380922 +0800
++++ b/drivers/usb/usbip/usbip_common.c	2026-12-05 15:03:26.523379981 +0800
+@@ -29,6 +29,11 @@
+ module_param(usbip_debug_flag, ulong, S_IRUGO|S_IWUSR);
+ MODULE_PARM_DESC(usbip_debug_flag, "debug flags (defined in usbip_common.h)");
+ 
++/* Lets userspace confirm this usbip-core carries the vsock fix (wsl2usb). */
++static unsigned long wsl2usb_vsock = 1;
++module_param(wsl2usb_vsock, ulong, 0444);
++MODULE_PARM_DESC(wsl2usb_vsock, "1 = usbip_recv() works on AF_VSOCK sockets");
++
+ /* FIXME */
+ struct device_attribute dev_attr_usbip_debug;
+ EXPORT_SYMBOL_GPL(dev_attr_usbip_debug);
+@@ -305,10 +310,19 @@
+ 	struct kvec iov = {.iov_base = buf, .iov_len = size};
+ 	struct msghdr msg = {.msg_flags = MSG_NOSIGNAL};
+ 	int total = 0;
++	int flags = MSG_WAITALL;
+ 
+ 	if (!sock || !buf || !size)
+ 		return -EINVAL;
+ 
++	/*
++	 * vsock refuses MSG_WAITALL for reads larger than its receive
++	 * high-water mark (hv_sock: 16 KiB) and fails them with -ENOMEM.
++	 * The loop below already copes with short reads.
++	 */
++	if (sock->sk && sock->sk->sk_family == AF_VSOCK)
++		flags = 0;
++
+ 	iov_iter_kvec(&msg.msg_iter, ITER_DEST, &iov, 1, size);
+ 
+ 	usbip_dbg_xmit("enter\n");
+@@ -317,7 +331,7 @@
+ 		sock->sk->sk_allocation = GFP_NOIO;
+ 		sock->sk->sk_use_task_frag = false;
+ 
+-		result = sock_recvmsg(sock, &msg, MSG_WAITALL);
++		result = sock_recvmsg(sock, &msg, flags);
+ 		if (result <= 0)
+ 			goto err;
+ 

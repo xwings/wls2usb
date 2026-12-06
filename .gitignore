@@ -1,0 +1,13 @@
+bench/hvbench.exe
+bench/hvbench-client
+build/
+agent/wsl2usb-agent.exe
+linux/wsl2usb
+linux/usbbench
+agent/wsl2usb-gui.exe
+agent/gui-res.o
+agent/test/guictl.exe
+bench/shmbench.exe
+bench/shmbench-client
+linux/fastpath/
+linux/fasttest
