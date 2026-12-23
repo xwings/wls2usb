@@ -38,7 +38,7 @@ Kernel C (patch against `drivers/usb/usbip/usbip_common.c`, applied with
   mark with `-ENOMEM`; the existing loop already handles short reads, so the
   patch passes no flags on vsock only (`kernel/usbip-vsock.patch`).
 - The marker parameter `wsl2usb_vsock=1` lets user space check the patched
-  module is loaded (`linux/wsl2usb.c:44`).
+  module is loaded (`linux/wsl2usb.c:47`).
 - Module versions: the running kernel does not expose symbol CRCs, so the
   script rebuilds `Module.symvers` from the CRCs stock modules import,
   excluding symbols the USB/IP modules themselves export

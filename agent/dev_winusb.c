@@ -4,6 +4,10 @@
  * it: no driver swap, no port cycle, no administrator rights. The fast path
  * (fastpath.c) uses it. Transfers are overlapped WinUsb_* calls completed on an
  * I/O completion port; cancelling one transfer is CancelIoEx on its OVERLAPPED.
+ * Bulk IN pipes run with WinUSB's RAW_IO policy: without it WinUSB sends a
+ * pipe's reads to the host controller one at a time, which held a B210 to
+ * 59 MB/s with 7680-byte reads. RAW_IO reads must be whole packets, so a read
+ * of another length goes through a bounce buffer rounded up to the next packet.
  */
 #include "device.h"
 
@@ -26,6 +30,7 @@ struct wreq {
     volatile LONG refs; /* the submitting thread and the completion */
     int issued;         /* the WinUsb_* call returned; CancelIoEx can find it */
     int cancel;         /* cancel as soon as it is issued */
+    uint8_t *bounce;    /* RAW_IO read of a length that is not whole packets: read here (after the wreq), then copy */
     wreq_t *prev, *next; /* in flight */
 };
 
@@ -36,6 +41,7 @@ typedef struct {
     int nifs;
     WINUSB_INTERFACE_HANDLE pipe_if[32];  /* owner of pipe (ep & 0xF) | (IN ? 16 : 0) */
     uint8_t zlp[16];                      /* SHORT_PACKET_TERMINATE currently set on OUT pipe ep */
+    USHORT raw_mps[16];                   /* IN pipe ep runs RAW_IO with packets this long; 0 = no RAW_IO */
     HANDLE iocp, thread;
     int skip;                            /* immediate completions post no packet (FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) */
     CRITICAL_SECTION lock;               /* inflight, issued, cancel */
@@ -141,6 +147,10 @@ static void wusb_finish(device_t *dev, wreq_t *r, DWORD err, DWORD n)
     LeaveCriticalSection(&w->lock);
     u->actual_length = n < u->length ? n : u->length;
     u->status = err ? wusb_errno(dev, err) : 0;
+    if (r->bounce && u->actual_length)
+        memcpy(u->buf, r->bounce, u->actual_length);
+    if (!err && n > u->length) /* the device sent more than asked for, into the bounce buffer's tail */
+        u->status = -LNX_EOVERFLOW;
     if (!err && u->dir_in && (u->flags & URB_SHORT_NOT_OK) && u->actual_length < u->length)
         u->status = -LNX_EREMOTEIO;
     wreq_put(r);
@@ -169,7 +179,9 @@ static DWORD WINAPI wusb_completions(LPVOID p)
 static void wusb_submit(device_t *dev, urb_t *u)
 {
     wusb_t *w = dev->priv;
-    wreq_t *r = calloc(1, sizeof *r);
+    ULONG mps = u->ep && u->dir_in ? w->raw_mps[u->ep] : 0;
+    ULONG len = !mps ? u->length : u->length ? (u->length + mps - 1) / mps * mps : mps; /* RAW_IO: whole packets */
+    wreq_t *r = calloc(1, sizeof *r + (len != u->length ? len : 0));
     BOOL ok;
 
     if (!r) {
@@ -177,6 +189,8 @@ static void wusb_submit(device_t *dev, urb_t *u)
         session_complete(u);
         return;
     }
+    if (len != u->length)
+        r->bounce = (uint8_t *)(r + 1);
     r->urb = u;
     r->refs = 2;
     EnterCriticalSection(&w->lock);
@@ -216,7 +230,7 @@ static void wusb_submit(device_t *dev, urb_t *u)
             if (WinUsb_SetPipePolicy(h, pipe, SHORT_PACKET_TERMINATE, sizeof on, &on))
                 w->zlp[u->ep] = on;
         }
-        ok = u->dir_in ? WinUsb_ReadPipe(h, pipe, u->buf, u->length, NULL, &r->ov)
+        ok = u->dir_in ? WinUsb_ReadPipe(h, pipe, r->bounce ? r->bounce : u->buf, len, NULL, &r->ov)
                        : WinUsb_WritePipe(h, pipe, u->buf, u->length, NULL, &r->ov);
     }
     if (ok && w->skip) { /* done already, and no completion packet will follow */
@@ -260,6 +274,25 @@ static void wusb_detach(device_t *dev)
 
 /* ---- open / close --------------------------------------------------------------------- */
 
+/* Put a bulk IN pipe on RAW_IO (see the top of the file). A read longer than
+ * the pipe's MAXIMUM_TRANSFER_SIZE then fails, so the limit is logged (0 if
+ * WinUSB does not tell). */
+static void raw_io_on(device_t *dev, WINUSB_INTERFACE_HANDLE h, const WINUSB_PIPE_INFORMATION *p)
+{
+    wusb_t *w = dev->priv;
+    UCHAR on = TRUE;
+    ULONG max = 0, size = sizeof max;
+
+    if (!WinUsb_SetPipePolicy(h, p->PipeId, RAW_IO, sizeof on, &on)) {
+        LOG("%s: RAW_IO refused on pipe 0x%02x (error %lu)", dev->info.busid, p->PipeId, GetLastError());
+        return;
+    }
+    WinUsb_GetPipePolicy(h, p->PipeId, MAXIMUM_TRANSFER_SIZE, &size, &max);
+    w->raw_mps[p->PipeId & 0xF] = p->MaximumPacketSize;
+    LOG("%s: pipe 0x%02x on RAW_IO, %u-byte packets, reads up to %lu bytes", dev->info.busid, p->PipeId,
+        p->MaximumPacketSize, max);
+}
+
 static int wusb_open(device_t *dev)
 {
     wusb_t *w = dev->priv;
@@ -286,8 +319,11 @@ static int wusb_open(device_t *dev)
             continue;
         for (UCHAR k = 0; k < id.bNumEndpoints; k++) {
             WINUSB_PIPE_INFORMATION p;
-            if (WinUsb_QueryPipe(w->ifh[i], 0, k, &p))
-                w->pipe_if[(p.PipeId & 0xF) | (p.PipeId & 0x80 ? 16 : 0)] = w->ifh[i];
+            if (!WinUsb_QueryPipe(w->ifh[i], 0, k, &p))
+                continue;
+            w->pipe_if[(p.PipeId & 0xF) | (p.PipeId & 0x80 ? 16 : 0)] = w->ifh[i];
+            if (p.PipeType == UsbdPipeTypeBulk && (p.PipeId & 0x80))
+                raw_io_on(dev, w->ifh[i], &p);
         }
     }
     w->skip = SetFileCompletionNotificationModes(w->file, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS);

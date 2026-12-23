@@ -160,6 +160,8 @@ static void hold_tests(libusb_device_handle *h)
 }
 
 static double g_handler_returned;
+static int g_holding;    /* holder_thread has the event lock ... */
+static double g_held_at; /* ... since then */
 
 static void *event_thread(void *arg)
 {
@@ -171,13 +173,26 @@ static void *event_thread(void *arg)
     return NULL;
 }
 
-/* The lower-level event lock API, and an idle event handler returning when interrupted. */
+static void *holder_thread(void *arg) /* holds the event lock for 50 ms */
+{
+    (void)arg;
+    libusb_lock_events(g_ctx);
+    g_held_at = now();
+    __atomic_store_n(&g_holding, 1, __ATOMIC_RELEASE);
+    usleep(50000);
+    libusb_unlock_events(g_ctx);
+    return NULL;
+}
+
+/* The lower-level event lock API, an idle event handler returning when
+ * interrupted, and waiting for the event lock while holding the event waiters
+ * lock, which libusb's own locks allow. */
 static void event_tests(void)
 {
     struct timeval zero = {0, 0};
     char detail[64];
     pthread_t th;
-    double t0;
+    double t0, ms;
     int r = libusb_try_lock_events(g_ctx);
 
     check(!r && libusb_event_handler_active(g_ctx) && !libusb_handle_events_locked(g_ctx, &zero), "event lock", NULL);
@@ -194,6 +209,23 @@ static void event_tests(void)
     pthread_join(th, NULL);
     snprintf(detail, sizeof detail, "returned after %.0f ms", (g_handler_returned - t0) * 1e3);
     check(g_handler_returned - t0 < 1, "interrupt event handler", detail);
+
+    if (pthread_create(&th, NULL, holder_thread, NULL)) {
+        check(0, "contended event lock", "cannot start a thread");
+        return;
+    }
+    alarm(10); /* a deadlock ends the program here (SIGALRM) */
+    while (!__atomic_load_n(&g_holding, __ATOMIC_ACQUIRE))
+        usleep(1000);
+    libusb_lock_event_waiters(g_ctx);
+    libusb_lock_events(g_ctx); /* the holder's unlock must get through while we hold the waiters lock */
+    ms = (now() - g_held_at) * 1e3;
+    libusb_unlock_event_waiters(g_ctx);
+    libusb_unlock_events(g_ctx);
+    pthread_join(th, NULL);
+    alarm(0);
+    snprintf(detail, sizeof detail, "got it %.0f ms after the holder", ms);
+    check(ms >= 45 && ms < 1000, "contended event lock", detail);
 }
 
 static void basic_tests(libusb_device_handle *h)

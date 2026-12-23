@@ -33,6 +33,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <linux/vm_sockets.h>
 #include <poll.h>
 #include <pthread.h>
@@ -45,10 +46,11 @@
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
-#define SHM_DIR "/mnt/wsl2usb-shm" /* where `wsl2usb fastpath` mounts WSLg's share; WSL2USB_SHM_DIR overrides */
+#define SHM_DIR "/mnt/wsl2usb-shm" /* where `wsl2usb up` mounts WSLg's share; WSL2USB_SHM_DIR overrides */
 #define CLS_MIN 10                 /* arena blocks are 1 KiB ... */
 #define CLS_MAX 25                 /* ... to 32 MiB (FP_MAX_TRANSFER) */
 #define WAIT_SLICE_NS 10000000ull  /* a synchronous call handles events in 10 ms slices */
@@ -127,7 +129,9 @@ static struct {
     uint64_t bump;             /* arena space never handed out starts here */
     uint64_t *freelist[CLS_MAX + 1];
     int nfreelist[CLS_MAX + 1], capfreelist[CLS_MAX + 1];
-    pthread_mutex_t ev_lock;   /* held by the thread handling events */
+    int ev_lock;               /* 1 while a thread handles events (events_trylock) */
+    pthread_mutex_t free_lock; /* with ev_free: ev_lock was released */
+    pthread_cond_t ev_free;
     uint64_t cpl_tail;         /* ev_lock */
     pthread_mutex_t wait_lock; /* with ev_cond: an event round finished */
     pthread_cond_t ev_cond;
@@ -143,7 +147,8 @@ static struct {
     .wake_fd = -1,
     .req_lock = PTHREAD_MUTEX_INITIALIZER,
     .lock = PTHREAD_MUTEX_INITIALIZER,
-    .ev_lock = PTHREAD_MUTEX_INITIALIZER,
+    .free_lock = PTHREAD_MUTEX_INITIALIZER,
+    .ev_free = PTHREAD_COND_INITIALIZER,
     .wait_lock = PTHREAD_MUTEX_INITIALIZER,
     .ev_cond = PTHREAD_COND_INITIALIZER,
     .list_lock = PTHREAD_MUTEX_INITIALIZER,
@@ -227,12 +232,18 @@ static int fp_connect(void) /* init_lock and ev_lock */
     struct timeval limit = {0, CONNECT_TIMEOUT_MS * 1000};
     struct op_common req = {htons(USBIP_VERSION), htons(OP_REQ_FASTPATH), 0}, rep;
     const char *dir = secure_getenv("WSL2USB_SHM_DIR"); /* not from the caller of a setuid program */
+    struct statfs fs;
     fp_hello_t hello;
     uint64_t rnd;
     char path[512];
 
     if (!dir || !*dir)
         dir = SHM_DIR;
+    if (statfs(dir, &fs) || fs.f_type != FUSE_SUPER_MAGIC) { /* WSLg's virtio-fs share, not just its mount point */
+        cannot_connect("WSLg's shared memory is not mounted at %s: run `wsl2usb up` (for a container: "
+                       "`wsl2usb up <container>` in WSL)", dir);
+        return -1;
+    }
     if (getrandom(&rnd, sizeof rnd, 0) != sizeof rnd)
         rnd = now_ns() ^ (uint64_t)getpid() << 32;
     memset(&hello, 0, sizeof hello);
@@ -560,6 +571,33 @@ static void round_done(void)
     pthread_mutex_unlock(&g.wait_lock);
 }
 
+/* The event lock is a flag, not a mutex: glibc before 2.34 has
+ * pthread_mutex_trylock in libpthread, and a library linked on a newer glibc
+ * names libc for it, so it would not load in a container with an older glibc.
+ * Waiting threads sleep on ev_free, which every release broadcasts. Like the
+ * mutex it replaces, it never takes wait_lock, which callers may hold. */
+static int events_trylock(void) /* 1 if this thread now handles events */
+{
+    int unlocked = 0;
+    return __atomic_compare_exchange_n(&g.ev_lock, &unlocked, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+static void events_lock(void)
+{
+    pthread_mutex_lock(&g.free_lock);
+    while (!events_trylock())
+        pthread_cond_wait(&g.ev_free, &g.free_lock);
+    pthread_mutex_unlock(&g.free_lock);
+}
+
+static void events_unlock(void)
+{
+    __atomic_store_n(&g.ev_lock, 0, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g.free_lock);
+    pthread_cond_broadcast(&g.ev_free);
+    pthread_mutex_unlock(&g.free_lock);
+}
+
 static struct timespec realtime_in(uint64_t ns) /* for pthread_cond_timedwait() */
 {
     struct timespec ts;
@@ -587,9 +625,9 @@ static void await_round(uint64_t ns) /* another thread handles events: wait for 
 static void wait_done(int *done)
 {
     while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)) {
-        if (!pthread_mutex_trylock(&g.ev_lock)) {
+        if (events_trylock()) {
             handle_events(now_ns() + WAIT_SLICE_NS, done);
-            pthread_mutex_unlock(&g.ev_lock);
+            events_unlock();
             round_done();
         } else {
             await_round(1000000);
@@ -711,9 +749,9 @@ static int connected(void)
     pthread_mutex_lock(&g.init_lock);
     if (!g.base && g.users && (!g.last_try || now_ns() - g.last_try >= RETRY_NS)) {
         g.last_try = now_ns();
-        pthread_mutex_lock(&g.ev_lock); /* an event handler must not see a half-made connection */
+        events_lock(); /* an event handler must not see a half-made connection */
         fp_connect();
-        pthread_mutex_unlock(&g.ev_lock);
+        events_unlock();
     }
     pthread_mutex_unlock(&g.init_lock);
     return g.base != NULL;
@@ -1412,17 +1450,17 @@ int LIBUSB_CALL libusb_handle_events_timeout_completed(libusb_context *ctx, stru
     (void)ctx;
     if (completed && __atomic_load_n(completed, __ATOMIC_ACQUIRE))
         return LIBUSB_SUCCESS;
-    if (pthread_mutex_trylock(&g.ev_lock)) {
+    if (!events_trylock()) {
         await_round(deadline - now); /* another thread handles events */
         return LIBUSB_SUCCESS;
     }
     if (g.dead || !g.base) { /* nothing will ever complete: do not let event loops spin */
-        pthread_mutex_unlock(&g.ev_lock);
+        events_unlock();
         idle_wait(deadline);
         return LIBUSB_SUCCESS;
     }
     handle_events(deadline, completed);
-    pthread_mutex_unlock(&g.ev_lock);
+    events_unlock();
     round_done();
     return LIBUSB_SUCCESS;
 }
@@ -1463,19 +1501,19 @@ void LIBUSB_CALL libusb_interrupt_event_handler(libusb_context *ctx)
 int LIBUSB_CALL libusb_try_lock_events(libusb_context *ctx)
 {
     (void)ctx;
-    return pthread_mutex_trylock(&g.ev_lock) ? 1 : 0;
+    return events_trylock() ? 0 : 1;
 }
 
 void LIBUSB_CALL libusb_lock_events(libusb_context *ctx)
 {
     (void)ctx;
-    pthread_mutex_lock(&g.ev_lock);
+    events_lock();
 }
 
 void LIBUSB_CALL libusb_unlock_events(libusb_context *ctx)
 {
     (void)ctx;
-    pthread_mutex_unlock(&g.ev_lock);
+    events_unlock();
     round_done();
 }
 
@@ -1488,10 +1526,7 @@ int LIBUSB_CALL libusb_event_handling_ok(libusb_context *ctx)
 int LIBUSB_CALL libusb_event_handler_active(libusb_context *ctx)
 {
     (void)ctx;
-    if (pthread_mutex_trylock(&g.ev_lock))
-        return 1;
-    pthread_mutex_unlock(&g.ev_lock);
-    return 0;
+    return __atomic_load_n(&g.ev_lock, __ATOMIC_ACQUIRE); /* a look: a trylock would turn other threads away */
 }
 
 void LIBUSB_CALL libusb_lock_event_waiters(libusb_context *ctx)

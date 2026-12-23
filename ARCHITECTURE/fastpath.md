@@ -30,14 +30,43 @@ Root rules: [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 ## Status
 
-`in progress`: everything is verified except the WinUSB backend, which has
-not run on hardware yet. The B210 was stuck at "Device Descriptor Request
-Failed" and needs a replug.
+`in progress`: everything is verified except transmit streaming through the
+WinUSB backend on real hardware.
+
+**WinUSB backend on a B210, 2026-12-22**, a second board, console agent with
+`--allow 2500:0020 --emulate`, not elevated, UHD 4.4 in a Docker container:
+
+- `uhd_usrp_probe --args type=b200` loaded the firmware and the FPGA,
+  initialized the codec and printed the device tree.
+- `benchmark_rate` receiving one channel with OAI's frames
+  (`recv_frame_size=7680`, 256 of them) ran 10 s each at 46.08 and
+  61.44 MS/s (246 MB/s) with no drops, overruns or sequence errors. Before
+  bulk IN pipes went on `RAW_IO`, 46.08 MS/s delivered 14.8 MS/s and dropped
+  two thirds of the samples.
+- On the idle RX pipe, reads of 7680 bytes (bounce buffer), 8192 bytes, 2 MB
+  and 0 bytes timed out after 300 ms; 2,097,153 bytes and 4 MB failed at once
+  with `LIBUSB_ERROR_IO` (the agent logged Win32 error 1).
+- Transmit was not run, because it radiates.
+
+**WinUSB backend on a B210, 2026-12-21**, console agent with
+`--allow 2500:0020 --allow 04b4:00f3`. Started from this WSL session it
+logged itself as elevated.
+
+- `uhd_find_devices --args type=b200` with UHD 4.8 in WSL loaded the
+  firmware through the fast path (bus ID 7-3, high speed), followed the
+  re-enumeration to SuperSpeed (7-1, 5 interfaces) and found the board. UHD
+  4.4 in a Docker container (Ubuntu 18.04, glibc 2.27, after
+  `wsl2usb up <container>`) then found it at 7-1, also under `sudo`.
+- `uhd_usrp_probe` stopped at the FPGA load with `fx3 is in state 5`, natively
+  on Windows too. That board was booting its ADALM-PLUTO firmware; in B210
+  mode (2026-12-22) its AD9361 never answered, on every host path.
 
 Verified on 2026-12-06 with the emulated device, unelevated. The last two
 library changes came after that run and were checked only against the running
 GUI: an empty device list after a lost connection, and `secure_getenv` for
-`WSL2USB_SHM_DIR`, whose override was honored.
+`WSL2USB_SHM_DIR`, whose override was honored. `fasttest` and
+`linux/test/up-smoke.sh` passed again on 2026-12-21, after the event lock
+became a flag and the library started checking for the share.
 
 **Conformance:** `linux/fasttest` passes on the fast path and, for comparison,
 on the real libusb over USB/IP. It checks:
@@ -47,7 +76,8 @@ on the real libusb over USB/IP. It checks:
 - a string read and a control stall;
 - bulk data integrity;
 - a 30 ms timeout and cancelling pending transfers;
-- the event lock API, and interrupting an idle event handler.
+- the event lock API, interrupting an idle event handler, and waiting for the
+  event lock while holding the event waiters lock.
 
 **Speed**, fast path against USB/IP with the same program. The emulated device
 answers instantly, so this measures the software path only.
@@ -91,7 +121,7 @@ the agent's CPU counter did not move.
 | `agent/dev_winusb.c` | WinUSB backend (`device_ops`) for devices on Windows' WinUSB driver. |
 | `linux/fastusb.c` | The drop-in `libusb-1.0.so.0`, built to `linux/fastpath/`; `wsl2usb up` copies it to `/usr/local/lib/wsl2usb/`. |
 | `linux/fasttest.c` | libusb conformance and speed test against the emulated device; runs on either libusb. |
-| `linux/Makefile` | Fails the library's build if it lacks a function the system's libusb exports (`linux/Makefile:15`). |
+| `linux/Makefile` | Fails the library's build if it lacks a function the system's libusb exports (`linux/Makefile:15`), or needs a glibc newer than 2.27 (`linux/Makefile:22`). |
 
 ## Language and Conventions
 
@@ -102,10 +132,22 @@ the agent's CPU counter did not move.
   `libusb-1.0.so.0`, like libusb. The build compares its exports with the
   system library's (`linux/Makefile:15`): both have 99 functions on libusb
   1.0.28.
+- **glibc floor:** `wsl2usb up <container>` copies the library into
+  containers, which bring their own glibc. It may need no glibc version newer
+  than 2.27, Ubuntu 18.04's (`GLIBC_FLOOR`, `linux/Makefile:22`). The build
+  reads the versions from its version needs (`readelf -V`), which is what the
+  loader checks; today the newest is 2.25 (`getrandom`). Its only `NEEDED`
+  library is `libc.so.6`. Functions that only libpthread had before glibc
+  2.34, such as `pthread_mutex_trylock` and `pthread_create`, get version 2.34
+  when linked on a newer glibc, so the library does not call them. Those that
+  libc already forwarded to libpthread (`pthread_mutex_lock`,
+  `pthread_cond_wait`) keep their old versions; on an older glibc they do
+  nothing until a program loads libpthread, and without it there is no second
+  thread to lock against.
 - **Windows side:** MinGW, linked with `-lwinusb`.
 - **Status and error numbers** on the wire equal libusb's
   (`common/fastpath_proto.h`, checked with `_Static_assert` in
-  `linux/fastusb.c:59-66`).
+  `linux/fastusb.c:61-68`).
 
 ## Design and Invariants
 
@@ -122,11 +164,15 @@ the agent's CPU counter did not move.
   - Escape hatch: `wsl2usb native <program>` preloads the system's libusb.
 - **Connection:**
   - The library connects at the first `libusb_get_device_list`, not in
-    `libusb_init` (`connected`, `linux/fastusb.c:709`).
+    `libusb_init` (`connected`, `linux/fastusb.c:747`).
   - Without the agent or the shared memory, the list is empty, one line on
-    stderr says why (`cannot_connect`, `linux/fastusb.c:169`), and another
+    stderr says why (`cannot_connect`, `linux/fastusb.c:174`), and another
     attempt waits at least 5 s. The vsock connect timeout is 500 ms instead
     of the kernel's 2 s.
+  - The share directory must be the virtio-fs mount, not just its mount
+    point (`statfs`, `linux/fastusb.c:242`). In a plain directory, such as a
+    restarted container's, the 128 MiB section would stay behind as a file
+    the agent cannot open.
   - A connection, once lost, stays dead until the last `libusb_exit`.
   - Connecting holds the event lock, so no event handler sees a half-made
     connection.
@@ -159,7 +205,7 @@ the agent's CPU counter did not move.
     libusb does: interfaces in order, alternate settings, endpoints, and the
     class-specific `extra` bytes after each item. Every length is checked,
     because the bytes come from the device (`parse_config`,
-    `linux/fastusb.c:965`).
+    `linux/fastusb.c:1003`).
 - **Trust:** the WSL side is less trusted.
   - The agent copies each request out of the section before checking it
     (`agent/fastpath.c:424`).
@@ -206,26 +252,44 @@ the agent's CPU counter did not move.
     `TIMED_OUT`; cancelled ones complete as `CANCELLED`.
   - The WinUSB backend cancels one request with `CancelIoEx` on its
     `OVERLAPPED`. A request that is not issued yet is cancelled right after it
-    is (`agent/dev_winusb.c:231`).
+    is (`agent/dev_winusb.c:245`).
 - **WinUSB backend:**
   - It finds the interface path through the GUIDs the driver package
     registers (`DeviceInterfaceGUIDs`) and opens it shared.
   - It maps each endpoint to the interface that owns it.
+  - Bulk IN pipes run with WinUSB's `RAW_IO` policy, so all of a pipe's reads
+    wait at the host controller at once. Without it WinUSB sends them one at
+    a time, which held a B210 to 59 MB/s with UHD's 7680-byte reads
+    (2026-12-22). `RAW_IO` reads must be whole packets. A read of another
+    length goes into a bounce buffer rounded up to the next packet and is
+    copied. Every B210 read does, because UHD keeps B200 frames off packet
+    multiples for the FX3. Data beyond the requested length completes as
+    `OVERFLOW`, as babble does on Linux (`raw_io_on`,
+    `agent/dev_winusb.c:280`). A read longer than the pipe's
+    `MAXIMUM_TRANSFER_SIZE`, logged at open (2 MB on the B210's controller),
+    fails with `LIBUSB_TRANSFER_ERROR`.
   - It maps `CLEAR_FEATURE(ENDPOINT_HALT)` to `WinUsb_ResetPipe`, and treats
     `ERROR_GEN_FAILURE` as a stall.
   - It needs no administrator rights and no driver swap. Another Windows
     program holding the device gives `LIBUSB_ERROR_BUSY`.
 - **libusb semantics in the drop-in library:**
   - One thread at a time handles events and runs the callbacks.
+  - The event lock is an atomic flag rather than a mutex, because of the
+    glibc floor (`events_trylock`, `linux/fastusb.c:579`). Threads waiting
+    for it sleep on their own condition variable, `ev_free`, which every
+    release broadcasts. Like the mutex it replaced, and like libusb's event
+    lock, it never takes the event waiters lock (`wait_lock`), so a thread
+    holding that lock may wait for the event lock (`fasttest` checks this).
+    `libusb_event_handler_active` only reads the flag.
   - Synchronous calls handle events themselves when no other thread does
-    (`linux/fastusb.c:587`).
+    (`linux/fastusb.c:625`).
   - The lower-level event API (`libusb_lock_events`, `libusb_wait_for_event`,
     …) maps onto the same locks.
   - Transfer data is copied once each way between the caller's buffer and the
     arena.
 - **Not provided:**
   - These calls fail the way libusb does where a platform lacks them
-    (`linux/fastusb.c:1677`): isochronous and bulk-stream transfers, hotplug,
+    (`linux/fastusb.c:1712`): isochronous and bulk-stream transfers, hotplug,
     poll fds, BOS descriptors, `libusb_dev_mem_alloc` and
     `libusb_wrap_sys_device`.
   - Also missing: alternate settings other than 0, configurations other than
@@ -244,17 +308,17 @@ the agent's CPU counter did not move.
    requests with `FP_ST_ERROR`.
 4. `fp_list` / `fp_open` (`agent/fastpath.c:188`, `agent/fastpath.c:204`):
    device table with descriptors; allowlist, backend choice, attach table.
-5. `winusb_device_create` (`agent/dev_winusb.c:327`) and `wusb_submit`
-   (`agent/dev_winusb.c:169`).
-6. `connected` and `libusb_get_device_list` (`linux/fastusb.c:709`,
-   `linux/fastusb.c:722`): lazy connection, device copies.
-7. `parse_config` / `libusb_get_config_descriptor` (`linux/fastusb.c:965`,
-   `linux/fastusb.c:1007`): descriptor parsing.
-8. `libusb_submit_transfer` (`linux/fastusb.c:1319`): arena allocation, copy,
+5. `winusb_device_create` (`agent/dev_winusb.c:363`) and `wusb_submit`
+   (`agent/dev_winusb.c:179`).
+6. `connected` and `libusb_get_device_list` (`linux/fastusb.c:747`,
+   `linux/fastusb.c:760`): lazy connection, device copies.
+7. `parse_config` / `libusb_get_config_descriptor` (`linux/fastusb.c:1003`,
+   `linux/fastusb.c:1045`): descriptor parsing.
+8. `libusb_submit_transfer` (`linux/fastusb.c:1357`): arena allocation, copy,
    request.
-9. `handle_events` and `wait_done` (`linux/fastusb.c:523`,
-   `linux/fastusb.c:587`): completion handling, polling and sleeping.
-10. `fasttest` (`linux/fasttest.c:310`).
+9. `handle_events` and `wait_done` (`linux/fastusb.c:534`,
+   `linux/fastusb.c:625`): completion handling, polling and sleeping.
+10. `fasttest` (`linux/fasttest.c:342`).
 
 ## Interactions
 
@@ -269,6 +333,9 @@ the agent's CPU counter did not move.
   - `wsl2usb up` installs the library as the distribution's libusb and mounts
     the share at `/mnt/wsl2usb-shm` (`WSL2USB_SHM_DIR` overrides it for the
     library).
+  - `wsl2usb up <container>` does the same in a running, privileged Docker
+    container: the library and loader configuration at the same paths, and
+    the share at `/mnt/wsl2usb-shm`.
   - `wsl2usb native` bypasses the library; `uninstall` removes it.
 - [Bench](bench.md): the shared-memory mechanism and its raw numbers.
 - External: WSLg's `wslg` virtio-fs share, WinUSB, the system's libusb (ABI
@@ -285,8 +352,14 @@ make                                         # zero warnings; fails if an export
 LD_LIBRARY_PATH=$PWD/linux/fastpath ./linux/fasttest      # the build in this tree; ends with PASS
 ./linux/wsl2usb up && ./linux/fasttest                     # installed as the default libusb; PASS
 sudo ./linux/wsl2usb attach emu-1 && sudo ./linux/wsl2usb native ./linux/fasttest   # real libusb, USB/IP
-linux/test/up-smoke.sh                       # with no agent running: install, default, native, uninstall
+linux/test/up-smoke.sh                       # with no agent running: install, default, containers, native, uninstall
 ```
+
+`up-smoke.sh` also covers containers when Docker runs: `ldd -r` of the
+library on Ubuntu 18.04's glibc 2.27, `fasttest` in a privileged container
+after `wsl2usb up <container>`, a restarted container (share unmounted:
+explained, nothing left behind), `uninstall <container>`, and an unprivileged
+container being refused.
 
 **UHD:** `uhd_find_devices --args type=b200` prints `No UHD Devices Found`
 (exit 1, UHD's code for no match) when only the emulated device is offered.
@@ -294,17 +367,26 @@ The agent logs `fast path: serving ...` and `client disconnected`. Without
 `--args type=b200`, UHD also probes the network for Ethernet USRPs, which hung
 past 30 s on this WSL setup with the real libusb too.
 
-**WinUSB, on hardware (not yet run):**
+**WinUSB, on hardware** (ran 2026-12-21 and 2026-12-22, see Status):
 
-1. Start the agent with `--allow 2500:0020 --allow 04b4:00f3` (no
-   administrator rights needed).
-2. Run `uhd_find_devices --args type=b200`. It should list the B210, and the
-   agent should log `opened on WinUSB`.
+1. Start the agent with `--allow 2500:0020 --allow 04b4:00f3`; it needs no
+   administrator rights.
+2. Run `uhd_find_devices --args type=b200`. It lists the B210, and the agent
+   logs `opened on WinUSB` for bus ID 7-3, then for 7-1 after the firmware
+   load.
+3. `uhd_usrp_probe --args type=b200` loads the FPGA and prints the device
+   tree. The FPGA loads once per power-up, so later runs must use the same
+   image (UHD then skips the load).
+4. `benchmark_rate --args "type=b200,master_clock_rate=61.44e6,num_recv_frames=256,recv_frame_size=7680"
+   --rx_rate 61.44e6 --duration 10 --channels 0` (from UHD's examples)
+   reports no dropped samples, overruns or sequence errors, and the agent
+   logs `pipe 0x86 on RAW_IO`. It receives only; a transmit rate would make
+   the board radiate.
 
 **Gaps:**
 
 - No test drives the agent with malformed requests.
-- No hardware run of the WinUSB backend.
+- No transmit streaming through the WinUSB backend on hardware.
 - No test for interrupt transfers, `ADD_ZERO_PACKET`, or descriptors of
   devices with several alternate settings or association descriptors.
 
@@ -329,14 +411,36 @@ past 30 s on this WSL setup with the real libusb too.
 
 ## Open Gaps / Roadmap
 
-- Run the WinUSB backend on the B210: `uhd_find_devices`, `uhd_usrp_probe`,
-  then `benchmark_rate` at 61.44 MS/s full duplex, once the board's FPGA power
-  problem is fixed.
+- The WinUSB backend on the B210: discovery, the FPGA load, codec init and
+  receiving at 61.44 MS/s work (2026-12-22). Transmit and full duplex at
+  61.44 MS/s are unmeasured.
+- A bulk read longer than WinUSB's `RAW_IO` limit (2 MB on the B210's
+  controller) fails. Splitting it into reads issued one after another, each
+  stopping at a short packet, would lift the limit; no target program reads
+  that much at once (UHD at most 16 KB, rtl-sdr and HackRF 256 KB).
 - Devices that are not on WinUSB could use the VBoxUSB backend through the
   fast path; `fp_open` refuses them today.
 - Alternate settings: WinUSB has `WinUsb_SetCurrentAlternateSetting`; the
   agent has no request for it yet (dfu-util, audio and video devices need
   it).
-- WinUSB's RAW_IO pipe policy is not used; it may matter for B210 rates.
+- The drop-in library makes new `libusb_device` objects on every
+  `libusb_get_device_list` (`linux/fastusb.c:760`), where libusb returns the
+  same object while it is referenced. UHD caches open handles by that object,
+  so searching again while the device is open opens it a second time, and the
+  agent refuses (`open ... refused: attached already`). `uhd_usrp_probe` then
+  logs `USB open failed: insufficient permissions` after its RFNoC check
+  (harmless), and a second `multi_usrp` on the same B210 (a GNU Radio source
+  and sink) would not find it. Reusing objects needs an identity per plug-in,
+  which `fp_dev_t` lacks. Found 2026-12-22.
+- WinUSB queues OUT transfers one at a time per pipe, and `RAW_IO` exists only
+  for IN pipes. Transmit throughput to a B210 is unmeasured.
+- A thread that finds the event lock taken waits for the holder's round to
+  end (`await_round`), but the holder may end it just before. The thread then
+  sleeps until its timeout, and if no other thread handles events, completions
+  wait as long: up to 1 ms in a synchronous call, and up to the caller's
+  timeout in `libusb_handle_events_timeout_completed` (60 s for
+  `libusb_handle_events`). It takes two threads handling events. A possible
+  fix: wait only while the flag is set, checked under `wait_lock`. Found in
+  review, not seen in a run.
 - A malformed-request test for the agent.
 - USB/IP over shared memory (root Roadmap) is still a proposal.

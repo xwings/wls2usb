@@ -48,8 +48,9 @@ the default for every libusb program (see [Run](#run)).
 | Auto-attach / re-enumeration (B210 firmware load) | `linux/autoattach.sh` follows the B210 to SuperSpeed after its firmware load; the agent now ends a session as soon as Windows reports the device removed (written, not yet tested on hardware) |
 | Windows GUI (`wsl2usb-gui.exe`) | verified: finds the WSL VM by itself, forwards/unforwards the emulated device and a B210 (capture 375 ms; unticking ended the WSL session), a second start brings up the running window, smoke test `agent/test/gui-smoke.sh`; following a WSL restart not yet tested |
 | One command (`wsl2usb up`) | verified: with no agent running it started the window through UAC, which found the WSL VM by itself; with the console agent and the emulated device (`linux/test/up-smoke.sh`) it sets the distribution up, has nothing to do the second time (41 ms), and `uninstall` restores the system's libusb; the `/etc/fstab` mount across a WSL restart is not yet tested |
-| Fast path (libusb over shared memory) | verified with the emulated device as the distribution's default libusb: `linux/fasttest` passes the same checks as the real libusb (descriptors, transfers, timeouts, cancel, event API), UHD 4.8 (`uhd_find_devices --args type=b200`) and `lsusb` run on it, the GUI shows and ends its sessions; exports all 99 functions of libusb 1.0.28 |
-| Fast path WinUSB backend (real devices without capture) | written, **not yet run on hardware** (the B210 needs a replug) |
+| Fast path (libusb over shared memory) | verified with the emulated device as the distribution's default libusb: `linux/fasttest` passes the same checks as the real libusb (descriptors, transfers, timeouts, cancel, event API), UHD 4.8 (`uhd_find_devices --args type=b200`) and `lsusb` run on it, the GUI shows and ends its sessions; exports all 99 functions of libusb 1.0.28; loads with glibc 2.27 and newer |
+| Fast path WinUSB backend (real devices without capture) | verified on a B210 (2026-12-22, agent not elevated): UHD 4.4 in a container loaded the firmware and FPGA, initialized the radio and received at 61.44 MS/s (246 MB/s) with no drops, using WinUSB's RAW_IO policy (59 MB/s without it); **transmit streaming not yet tested**; a single read above WinUSB's limit (2 MB here) fails. An earlier board never got past the FPGA load or codec init, natively on Windows too |
+| Docker containers (`wsl2usb up <container>`) | verified: `linux/test/up-smoke.sh` (privileged and unprivileged throwaway containers, a restarted one), and UHD 4.4 in a 5Ghoul container (Ubuntu 18.04) found the B210 through the fast path |
 | Background service / autostart | not started |
 
 Measured with the same libusb test program (`linux/fasttest`) against the
@@ -154,6 +155,31 @@ Limits:
 Without wsl2usb on Windows, libusb programs see no devices and say why once.
 The shared memory is WSLg's internal mechanism, so a WSL update could change
 it; USB/IP keeps working regardless.
+
+### Docker containers
+
+A container has its own libusb and files, so the fast path has to be set up
+in it too. With the container running:
+
+```sh
+wsl2usb up <container>        # in WSL; again after the container restarts
+```
+
+This mounts WSLg's shared memory in the container and makes the fast path
+the container's libusb, so its libusb programs (UHD, OAI's `nr-softmodem`,
+...) reach the offered devices like programs in WSL do. `wsl2usb uninstall
+<container>` gives the container its own libusb back; a plain `wsl2usb
+uninstall` leaves containers as they are.
+
+- The container must be privileged (`docker run --privileged`): the mount
+  needs it, and Docker's default seccomp profile refuses the Hyper-V socket
+  the fast path uses.
+- It needs glibc 2.27 or newer in the container (Ubuntu 18.04 and later),
+  and the usual tools there (`mount`, `ldconfig`, coreutils), which
+  distroless images lack.
+- The library stays installed when the container restarts, but the mount does
+  not. Until you run `up <container>` again, libusb programs there list no
+  devices and say why.
 
 ### Devices that need a Linux driver (USB/IP)
 

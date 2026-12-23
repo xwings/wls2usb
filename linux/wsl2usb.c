@@ -1,8 +1,9 @@
 /*
  * wsl2usb: links this WSL2 distribution with wsl2usb on Windows.
  *
- *   wsl2usb up                 set this distribution up (sudo, once), start wsl2usb on
- *                              Windows if needed, list the devices it offers
+ *   wsl2usb up [container...]  set this distribution up (sudo, once) and the named
+ *                              running Docker containers, start wsl2usb on Windows
+ *                              if needed, list the devices it offers
  *   wsl2usb list
  *   wsl2usb attach <busid>     (root) a device for a Linux driver, over USB/IP
  *   wsl2usb detach <port>      (root)
@@ -10,6 +11,7 @@
  *   wsl2usb native <program>   run a libusb program on the system's libusb (for
  *                              devices attached over USB/IP)
  *   wsl2usb uninstall          (root) undo what `up` set up
+ *   wsl2usb uninstall <container>...  undo it in those containers only
  *
  * `up` makes the fast path's libusb (linux/fastusb.c) the distribution's
  * libusb, so libusb programs reach the offered devices through shared memory,
@@ -23,6 +25,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/vm_sockets.h>
@@ -539,8 +542,8 @@ static int system_ready(const char *self, const char *lib)
  * mount WSLg's shared memory now and at every start. Root; idempotent. */
 static int system_install(const char *self, const char *lib)
 {
-    static const char conf[] = "# wsl2usb: libusb programs use the fast path (`wsl2usb uninstall` removes this)\n"
-                               LIB_DIR "\n";
+    static const char conf[] = "# wsl2usb: libusb programs use the fast path "
+                               "(`wsl2usb uninstall [container]` in WSL removes this)\n" LIB_DIR "\n";
     char *ldconfig[] = {"ldconfig", NULL};
     char *old;
     size_t len;
@@ -631,6 +634,94 @@ static int system_uninstall(void)
     if (share_mounted() && umount2(SHM_DIR, MNT_DETACH))
         fprintf(stderr, "cannot unmount %s: %s\n", SHM_DIR, strerror(errno)), r = -1;
     return r | removed(SHM_DIR, 1);
+}
+
+/* ---- Docker containers ----------------------------------------------------------------- */
+
+/* A container has its own libusb and file system. `up NAME` mounts WSLg's
+ * share in a running container (until it stops), then copies in the
+ * distribution's root-owned copies of the library and the loader
+ * configuration, at the same paths. It takes a privileged container: mounting
+ * needs CAP_SYS_ADMIN, and Docker's default seccomp profile refuses Hyper-V
+ * sockets. */
+static int containers_ok(char **names)
+{
+    for (; *names; names++) {
+        const char *c = *names;
+        int ok = isalnum((unsigned char)*c);
+        while (ok && *++c)
+            ok = isalnum((unsigned char)*c) || strchr("_.-", *c);
+        if (!ok) { /* Docker's rule for container names; IDs follow it too */
+            fprintf(stderr, "not a Docker container name: %s\n", *names);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int in_container(const char *name, char *const cmd[]) /* cmd's exit status, run as root in it */
+{
+    char *argv[16] = {"docker", "exec", "-u", "root", (char *)name};
+    int n = 5;
+
+    while (*cmd && n < 15)
+        argv[n++] = *cmd++;
+    argv[n] = NULL;
+    return run(argv, NULL, 0);
+}
+
+static int copy_into(const char *name, const char *path) /* to the same path in the container */
+{
+    char to[PATH_MAX];
+    char *cp[] = {"docker", "cp", (char *)path, to, NULL};
+
+    if (snprintf(to, sizeof to, "%s:%s", name, path) >= (int)sizeof to)
+        return -1;
+    return run(cp, NULL, 0);
+}
+
+static int container_has_share(const char *name)
+{
+    char *grep[] = {"grep", "-q", " " SHM_DIR " virtiofs ", "/proc/mounts", NULL};
+    return !in_container(name, grep);
+}
+
+static int container_install(const char *name)
+{
+    char *dirs[] = {"mkdir", "-p", LIB_DIR, SHM_DIR, NULL};
+    char *mount_share[] = {"mount", "-t", "virtiofs", "-o", "dax=always", "wslg", SHM_DIR, NULL};
+    char *own[] = {"chown", "0:0", LIB_DIR "/libusb-1.0.so.0", LDCONF, NULL}; /* docker cp keeps our owner */
+    char *ldconfig[] = {"ldconfig", NULL};
+
+    if (in_container(name, dirs) || (!container_has_share(name) && in_container(name, mount_share))) {
+        fprintf(stderr, "cannot mount WSLg's shared memory in container %s: is it running, with --privileged?\n", name);
+        return -1;
+    }
+    if (copy_into(name, LIB_DIR "/libusb-1.0.so.0") || copy_into(name, LDCONF) || in_container(name, own) ||
+        in_container(name, ldconfig)) {
+        fprintf(stderr, "cannot install the fast path in container %s\n", name);
+        return -1;
+    }
+    printf("libusb programs in container %s now use the fast path; after it restarts, run `wsl2usb up %s` again\n",
+           name, name);
+    return 0;
+}
+
+static int container_uninstall(const char *name)
+{
+    char *unmount[] = {"umount", "-l", SHM_DIR, NULL};
+    char *rm[] = {"rm", "-df", LIB_DIR "/libusb-1.0.so.0", LDCONF, LIB_DIR, SHM_DIR, NULL};
+    char *ldconfig[] = {"ldconfig", NULL};
+    int r = container_has_share(name) && in_container(name, unmount);
+
+    r |= in_container(name, rm) != 0;
+    r |= in_container(name, ldconfig) != 0; /* also after a partial rm: the loader cache must not name a gone file */
+    if (r) {
+        fprintf(stderr, "cannot undo everything `wsl2usb up %s` did there (see above)\n", name);
+        return -1;
+    }
+    printf("libusb programs in container %s use its own libusb again\n", name);
+    return 0;
 }
 
 /* Starting Windows programs needs WSL's interop socket, which sudo's clean environment does not name. */
@@ -746,14 +837,14 @@ static int as_root(char **argv) /* run this command again through sudo */
     return 1;
 }
 
-static int cmd_up(char **argv)
+static int cmd_up(char **argv, char **containers)
 {
     char self[PATH_MAX], lib[PATH_MAX], gui[PATH_MAX], exe[PATH_MAX + 32];
     char *start[] = {exe, NULL};
     uint32_t count = 0;
     int tries = 0, st;
 
-    if (self_path(self))
+    if (!containers_ok(containers) || self_path(self))
         return 1;
     beside(self, "fastpath/libusb-1.0.so.0", lib, sizeof lib);
     beside(self, "../agent/" WIN_GUI, gui, sizeof gui);
@@ -767,6 +858,9 @@ static int cmd_up(char **argv)
         if (system_install(self, lib))
             return 1;
     }
+    for (; *containers; containers++)
+        if (container_install(*containers))
+            return 1;
     find_interop();
     windows_install(gui, exe, sizeof exe);
     if (!agent_answers()) {
@@ -793,11 +887,18 @@ static int cmd_up(char **argv)
     return 0;
 }
 
-static int cmd_uninstall(char **argv)
+static int cmd_uninstall(char **argv, char **containers)
 {
     char dir[PATH_MAX], copy[PATH_MAX + 32];
-    int on_windows;
+    int on_windows, r = 0;
 
+    if (*containers) { /* only them */
+        if (!containers_ok(containers))
+            return 1;
+        for (; *containers; containers++)
+            r |= container_uninstall(*containers);
+        return r ? 1 : 0;
+    }
     if (geteuid())
         return as_root(argv);
     find_interop();
@@ -850,7 +951,7 @@ int main(int argc, char **argv)
         i += 2;
     }
     if (i < argc && !strcmp(argv[i], "up"))
-        return cmd_up(argv);
+        return cmd_up(argv, argv + i + 1);
     if (i < argc && !strcmp(argv[i], "list"))
         return cmd_list(NULL);
     if (i + 1 < argc && !strcmp(argv[i], "attach"))
@@ -862,8 +963,8 @@ int main(int argc, char **argv)
     if (i + 1 < argc && !strcmp(argv[i], "native"))
         return cmd_native(argv + i + 1);
     if (i < argc && !strcmp(argv[i], "uninstall"))
-        return cmd_uninstall(argv);
-    fprintf(stderr, "usage: wsl2usb [--port N] up | list | attach <busid> | detach <port> | status |\n"
-                    "               native <program> [args...] | uninstall\n");
+        return cmd_uninstall(argv, argv + i + 1);
+    fprintf(stderr, "usage: wsl2usb [--port N] up [container...] | list | attach <busid> | detach <port> | status |\n"
+                    "               native <program> [args...] | uninstall [container...]\n");
     return 2;
 }
